@@ -181,7 +181,7 @@ def _credentials(path: Path) -> tuple[dict[str, tuple[str, str]], str]:
 class QuotaService:
     """手动和定时刷新共用线程池。同一账号同时只发起一次查询。"""
 
-    def __init__(self, storage: Storage, credentials_path: Path, refresh_minutes: int = 15):
+    def __init__(self, storage: Storage, credentials_path: Path, refresh_minutes: int = 0):
         self.storage = storage
         self.credentials_path = Path(credentials_path)
         self.refresh_minutes = refresh_minutes

@@ -1,6 +1,6 @@
 # Coding Plan 额度看板（quotaboard）
 
-集中查看 Coding Plan 账号（Claude / ChatGPT / …）的余量、重置时间和订阅到期日。支持多人共享同一个账号、按登录用户隔离数据、定时查询 Codex 余量。
+集中查看 Coding Plan 账号（Claude / ChatGPT / …）的余量、重置时间和订阅到期日。支持多人共享同一个账号、按登录用户隔离数据、手动查询 Codex 余量。
 后端使用 Python 标准库，前端是原生 JS，运行时无第三方依赖。
 
 ## 本地运行
@@ -25,7 +25,7 @@ uv run pytest -q                               # 测试
 | `--data` | `data/accounts.json` | 数据文件（明文 JSON）；口令文件、锁定文件放在同一目录 |
 | `--auth-file` | `<数据目录>/auth.json` | 用户名和密码哈希 |
 | `--codex-file` | `<数据目录>/codex.json` | 每个邮箱对应的查询凭证，也可设 `QUOTABOARD_CODEX_FILE` |
-| `--refresh-minutes` | `15` | 自动查询间隔，0 表示只允许手动刷新，也可设 `QUOTABOARD_REFRESH_MINUTES` |
+| `--refresh-minutes` | `0` | 自动查询间隔，默认关闭自动查询，只允许手动刷新；需要时也可设 `QUOTABOARD_REFRESH_MINUTES` |
 | `--no-auth` | 关 | 免登录时所有人拥有管理员视图和账号编辑权限，仅用于本机调试 |
 | `--max-failures` | `5` | 连续错口令多少次后锁定并停止服务 |
 | `--session-hours` | `24` | 登录会话闲置多久失效 |
@@ -58,7 +58,7 @@ uv run pytest -q                               # 测试
 
 ### 手动凭证
 
-在首页「授权 Codex」中点击「手动配置凭证」或「更新手动凭证」，填写对应账号的 Access Token 和 Account ID。保存凭证后看板立即刷新该账号，已保存的值不会返回浏览器。请勿提交完整的登录文件、平台 API Key 或刷新令牌。
+在首页「授权 Codex」中点击「手动配置凭证」或「更新手动凭证」，填写对应账号的 Access Token 和 Account ID。保存凭证后请按需手动刷新该账号，已保存的值不会返回浏览器。请勿提交完整的登录文件、平台 API Key 或刷新令牌。
 
 管理员及该账号所属的用户均可更换凭证，更新会影响同一邮箱的查询。当前局域网部署使用明文 HTTP，仅在可信网络填写。若需跨网络使用，请启用 HTTPS 或使用下述 SSH 配置方式。
 
@@ -74,7 +74,7 @@ uv run pytest -q                               # 测试
 
 ### 查询周期
 
-服务启动和每轮定时任务自动查询所有未归档的 ChatGPT、Codex、OpenAI 和 GPT 账号。面板的「刷新全部余量」只查询当前登录用户可访问的在用账号，不受页面筛选影响。「刷新余量」只查当前账号。独立授权通过 `account/rateLimits/read` 查询，手动凭证通过 `https://chatgpt.com/backend-api/codex/usage` 查询。同一账号的并发查询合并。面板每分钟重新读取结果。
+默认不会在服务启动或后台定时查询额度。面板的「刷新全部余量」只查询当前登录用户可访问的在用账号，不受页面筛选影响。「刷新余量」只查当前账号。独立授权通过 `account/rateLimits/read` 查询，手动凭证通过 `https://chatgpt.com/backend-api/codex/usage` 查询。同一账号的并发查询合并。只有显式设置 `--refresh-minutes` 或 `QUOTABOARD_REFRESH_MINUTES` 为正数时才会启用后台定时查询。面板每分钟重新读取已保存的结果，不会因此发起额度查询。
 
 各窗口独立显示剩余百分比和重置时刻，总已用取各窗口已用百分比最大值。查询失败保留上次成功结果，已过重置时间的窗口显示待刷新。手动更新已用额度后会清除旧窗口，下一次成功查询恢复自动结果。其他服务商继续手动记录。
 

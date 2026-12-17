@@ -55,7 +55,7 @@ class QuotaServer(ThreadingHTTPServer):
         trust_proxy: bool = False,
         ssl_context: ssl.SSLContext | None = None,
         credentials_path: Path | None = None,
-        refresh_minutes: int = 15,
+        refresh_minutes: int = 0,
     ):
         super().__init__(addr, Handler)
         self.storage = storage
@@ -508,7 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--data", default=os.environ.get("QUOTABOARD_DATA", str(DEFAULT_DATA)), help="数据文件路径（明文 JSON）；口令文件与锁定文件放在同目录")
     s.add_argument("--auth-file", default=os.environ.get("QUOTABOARD_AUTH_FILE"), help="口令哈希文件，默认 <数据目录>/auth.json")
     s.add_argument("--codex-file", type=Path, default=os.environ.get("QUOTABOARD_CODEX_FILE"), help="Codex 凭证，默认 <数据目录>/codex.json")
-    s.add_argument("--refresh-minutes", type=int, default=os.environ.get("QUOTABOARD_REFRESH_MINUTES", "15"), help="后台刷新间隔（分钟），0 禁用定时刷新")
+    s.add_argument("--refresh-minutes", type=int, default=os.environ.get("QUOTABOARD_REFRESH_MINUTES", "0"), help="后台刷新间隔（分钟），默认 0 只允许手动刷新")
     s.add_argument("--no-auth", action="store_true", help="不要口令（只建议可信内网）")
     s.add_argument("--max-failures", type=int, default=int(os.environ.get("QUOTABOARD_MAX_FAILURES", "5")), help="连续错口令多少次后锁定并停止服务，默认 5")
     s.add_argument("--session-hours", type=float, default=float(os.environ.get("QUOTABOARD_SESSION_HOURS", "24")), help="登录会话闲置多少小时失效，默认 24")

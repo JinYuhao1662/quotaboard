@@ -222,24 +222,20 @@ function renderRefreshButtons() {
     btn.innerHTML = icon('refresh', 'sm') + (active ? '查询中…' : key === 'all' ? '刷新全部余量' : '刷新余量');
   });
 }
-async function refreshQuota(key, credentialsSaved = false) {
-  if (refreshing && !credentialsSaved) return;
-  const prefix = credentialsSaved ? '凭证已保存，' : '';
+async function refreshQuota(key) {
+  if (refreshing) return;
   refreshing = key;
   renderRefreshButtons();
   try {
     const path = key === 'all' ? '/api/accounts/refresh' : `/api/accounts/${key}/refresh`;
     const { results } = await api('POST', path, {});
-    if (!await load()) {
-      if (credentialsSaved) toast('凭证已保存，暂时无法加载最新余量');
-      return;
-    }
+    if (!await load()) return;
     const failed = results.filter(r => !r.ok);
-    if (!results.length) toast(prefix + '没有可查询的账号');
-    else if (key !== 'all') toast(prefix + (failed.length ? `刷新失败：${failed[0].error}` : '余量已刷新'));
+    if (!results.length) toast('没有可查询的账号');
+    else if (key !== 'all') toast(failed.length ? `刷新失败：${failed[0].error}` : '余量已刷新');
     else if (!failed.length) toast(`已刷新 ${results.length} 个账号的余量`);
     else toast(`成功 ${results.length - failed.length} 个，失败 ${failed.length} 个 · ${failed[0].error}`);
-  } catch (e) { toast(`${prefix}刷新失败：${e.message}`); }
+  } catch (e) { toast(`刷新失败：${e.message}`); }
   finally {
     if (refreshing === key) refreshing = null;
     renderRefreshButtons();
@@ -929,7 +925,7 @@ async function pollDeviceLogin(login) {
   if (!oauth.open || login !== deviceLogin) return;
   if (result?.status === 'success') {
     stopDeviceLogin(false);
-    return finishOAuth('Codex 授权成功，余量已刷新');
+    return finishOAuth('Codex 授权成功，请手动刷新余量');
   }
   if (result?.status === 'pending' && Date.now() < login.expiresAt) {
     oauthStatus.textContent = '等待授权…';
@@ -1030,8 +1026,7 @@ credentialsForm.addEventListener('submit', async e => {
     credentialsForm.inert = true;
     await api('POST', `/api/accounts/${id}/credentials`, { accessToken, accountId });
     credentials.close();
-    toast('凭证已保存，正在查询余量…');
-    void refreshQuota(id, true);
+    toast((await load()) ? '凭证已保存，请手动刷新余量' : '凭证已保存，请刷新页面查看');
   } catch (err) {
     error.textContent = err.message;
   } finally { credentialsForm.inert = false; }

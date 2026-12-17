@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from quotaboard import quota
+from quotaboard.server import build_parser
 from quotaboard.storage import Storage, ValidationError
 
 
@@ -55,6 +56,11 @@ def configure(service, data=None):
     if data is None:
         data = {"one@example.com": PAIR}
     service.credentials_path.write_text(json.dumps(data), "utf-8-sig")
+
+
+def test_command_defaults_to_manual_refresh(monkeypatch):
+    monkeypatch.delenv("QUOTABOARD_REFRESH_MINUTES", raising=False)
+    assert build_parser().parse_args(["serve"]).refresh_minutes == 0
 
 
 def test_probe_request_and_window_normalization(http):
@@ -159,6 +165,7 @@ def test_do_not_overwrite_edits_during_probe(service, monkeypatch, change):
 
 
 def test_manual_and_scheduled_refresh_share_work(service, monkeypatch):
+    service.refresh_minutes = 15
     configure(service, {"one@example.com": PAIR, "two@example.com": {**PAIR, "accountId": "other-id"}})
     started = threading.Event()
     release = threading.Event()
@@ -182,8 +189,7 @@ def test_manual_and_scheduled_refresh_share_work(service, monkeypatch):
     assert calls == ["fake-id", "other-id"]
 
 
-def test_zero_disables_scheduler_but_keeps_manual_refresh(service):
-    service.refresh_minutes = 0
+def test_default_disables_scheduler_but_keeps_manual_refresh(service):
     service.start()
     assert service._thread is None
     configure(service)
