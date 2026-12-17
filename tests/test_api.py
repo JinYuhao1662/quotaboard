@@ -11,14 +11,15 @@ from quotaboard.server import QuotaServer
 from quotaboard.storage import Storage, normalize_provider, validate_account, ValidationError
 
 SAMPLE = {
-    "owner": "我", "name": "主号", "provider": "Claude 20X", "account": "main@example.com", "password": "p@ss",
+    "owners": ["jinyuhao"], "name": "主号", "provider": "Claude 20X", "account": "main@example.com", "password": "p@ss",
     "resetDay": 3, "resetTime": "08:00", "subStart": "2026-09-09", "used": 35,
     "notes": "备注", "mailPlatform": "mail.tm", "recoveryEmail": "backup@example.com", "phone": "", "smsPlatform": "", "totp": "",
 }
 
 
 @pytest.fixture
-def base_url(tmp_path):
+def base_url(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUOTABOARD_ADMIN", "jinyuhao")
     server = QuotaServer(("127.0.0.1", 0), Storage(tmp_path / "accounts.json"))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -68,7 +69,7 @@ def test_used_update_touches_quota_timestamp(base_url, monkeypatch):
 
 
 @pytest.mark.parametrize("bad, message", [
-    ({**SAMPLE, "name": " "}, "用户名不能为空"),
+    ({**SAMPLE, "name": " "}, "账号显示名不能为空"),
     ({**SAMPLE, "resetDay": 8}, "重置时间（周几）"),
     ({**SAMPLE, "resetTime": "25:00"}, "HH:MM"),
     ({**SAMPLE, "subStart": "2026/09/09"}, "YYYY-MM-DDTHH:MM"),
@@ -82,13 +83,28 @@ def test_validation_errors(base_url, bad, message):
     assert status == 400 and message in body["error"]
 
 
-def test_owner_optional_and_shared_aliases(base_url):
-    status, shared = call(f"{base_url}/api/accounts", "POST", {**SAMPLE, "owner": ""})
-    assert status == 201 and shared["owner"] == "", "留空 = 共享账号"
-    status, aliased = call(f"{base_url}/api/accounts", "POST", {**SAMPLE, "owner": "全部"})
-    assert status == 201 and aliased["owner"] == "", "「全部」按共享处理"
-    status, named = call(f"{base_url}/api/accounts", "POST", {**SAMPLE, "owner": " 我 "})
-    assert status == 201 and named["owner"] == "我"
+def test_only_registered_owners_allowed_even_in_local_mode(base_url):
+    api = f"{base_url}/api/accounts"
+    fields = {key: value for key, value in SAMPLE.items() if key != "owners"}
+    for bad in ({}, {"owner": "old"}, {"owners": []}, {"owners": "other"}, {"owners": ["jinyuhao", "other"]}):
+        assert call(api, "POST", {**fields, **bad})[0] == 400
+    assert call(api, "POST", SAMPLE)[0] == 201
+    assert call(api + "/1", "PUT", {"owners": []})[0] == 400
+    assert call(api + "/1", "PUT", {"owners": ["other"]})[0] == 400
+
+
+def test_v2_upgrade_keeps_explicit_owners_and_archives(tmp_path):
+    path = tmp_path / "accounts.json"
+    rows = [{"id": i, "owner": name, "archived": True, "provider": "Claude 5X"}
+            for i, name in enumerate((" Alice ", "全部", "", "共享", "旧标签"), 1)]
+    original = json.dumps({"version": 2, "accounts": rows})
+    path.write_text(original, "utf-8")
+    st = Storage(path)
+    assert [a["owners"] for a in st.list()] == [["alice"], [], [], [], ["旧标签"]]
+    assert all(a["archived"] and "owner" not in a for a in st.list())
+    assert [a["id"] for a in st.list(viewer="alice")] == [1]
+    assert st.list(viewer="bob") == []
+    assert (tmp_path / "accounts.json.v2.bak").read_text("utf-8") == original
 
 
 def test_sub_start_keeps_time_of_day(base_url):
@@ -172,7 +188,7 @@ def test_v1_file_is_upgraded_with_backup(tmp_path):
 
     storage = Storage(path)
     doc = json.loads(path.read_text("utf-8"))
-    assert doc["version"] == 2 and doc["nextId"] == 6
+    assert doc["version"] == 3 and doc["nextId"] == 6
     assert [a["provider"] for a in doc["accounts"]] == ["Claude 20X", "ChatGPT 20X", "Claude 5X", "Kimi 20X"], "存量账号补 20X，已写档位的保留"
     assert all(a["archived"] is False and a["archiveReason"] == "" and a["archivedAt"] is None for a in doc["accounts"])
     assert [(a["id"], a["name"], a["password"], a["used"]) for a in doc["accounts"]] == [(a["id"], a["name"], a["password"], a["used"]) for a in V1_DOC["accounts"]]
@@ -194,7 +210,7 @@ def test_old_file_swapped_in_while_running_is_upgraded_on_read(tmp_path):
     assert [a["provider"] for a in storage.list()] == ["Claude 20X", "ChatGPT 20X", "Claude 5X", "Kimi 20X"]
     storage.update(1, {"used": 50})
     doc = json.loads(path.read_text("utf-8"))
-    assert doc["version"] == 2 and doc["accounts"][1]["provider"] == "ChatGPT 20X", "下一次写入时落盘"
+    assert doc["version"] == 3 and doc["accounts"][1]["provider"] == "ChatGPT 20X", "下一次写入时落盘"
 
 
 def test_broken_file_does_not_block_startup(tmp_path):

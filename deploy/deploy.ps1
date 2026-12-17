@@ -1,18 +1,18 @@
 ﻿<#
 .SYNOPSIS
-  一键部署。默认局域网主机（SSH 别名 j14729c = 192.168.50.201，根目录 C:\ps_kernel\quotaboard，端口 38471，HTTP + 口令登录，开机自启）。
+  一键部署。默认局域网主机（SSH 别名 sjd19058f = 192.168.51.41，根目录 C:\jinyuhao\quotaboard，端口 38471，HTTP + 用户名密码登录，开机自启）。
   远端命令一律经 powershell -EncodedCommand 执行，不依赖远端默认 shell 是 cmd 还是 PowerShell；路径写正斜杠。
   步骤：ssh 探活 → 远端没有 uv 就上传本机 uv.exe → 同步项目文件（不碰远端 data/）→ 远端建 .venv
-       → 随机生成访问口令，文件对文件传到远端交给 set-password（不出现在任何命令行）→ 注册计划任务并启动 → 本机探活。
+       → 仅首次安装时生成管理员密码 → 注册计划任务并启动 → 本机探活。
 .EXAMPLE
   .\deploy\deploy.ps1                                   # 局域网
   .\deploy\deploy.ps1 -SkipPassword                     # 更新代码，不改口令
   .\deploy\deploy.ps1 -SshHost 139.159.214.28 -RemoteIp 139.159.214.28 -Root C:/ps-quotaboard -Tls   # 公网：HTTPS + 客户端证书（先 make-certs.ps1）
 #>
 param(
-  [string]$SshHost = "j14729c",
-  [string]$RemoteIp = "192.168.50.201",
-  [string]$Root = "C:/ps_kernel/quotaboard",
+  [string]$SshHost = "sjd19058f",
+  [string]$RemoteIp = "192.168.51.41",
+  [string]$Root = "C:/jinyuhao/quotaboard",
   [int]$Port = 38471,
   [switch]$Tls,
   [string]$CertsDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "certs"),
@@ -61,7 +61,13 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 foreach ($item in @("pyproject.toml", "uv.lock", ".python-version", "README.md", "quotaboard", "static", "deploy")) {
   Copy-Item (Join-Path $Local $item) -Destination $stage -Recurse -Force
 }
-Get-ChildItem $stage -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+$stagePath = (Resolve-Path -LiteralPath $stage).ProviderPath
+if ((Split-Path $stagePath -Parent) -ne (Resolve-Path -LiteralPath $env:TEMP).ProviderPath -or
+    (Split-Path $stagePath -Leaf) -notmatch '^quotaboard-deploy-[a-f0-9]{32}$') { throw "临时路径异常" }
+foreach ($cache in (Get-ChildItem -LiteralPath $stagePath -Recurse -Directory -Filter "__pycache__")) {
+  if (-not $cache.FullName.StartsWith("$stagePath\")) { throw "缓存路径异常" }
+  Remove-Item -LiteralPath $cache.FullName -Recurse -Force
+}
 if ($Tls) {
   New-Item -ItemType Directory -Force (Join-Path $stage "certs") | Out-Null
   foreach ($f in @("ca.crt", "server.crt", "server.key")) { Copy-Item (Join-Path $CertsDir $f) (Join-Path $stage "certs") }   # 只传服务端需要的三件
@@ -69,17 +75,24 @@ if ($Tls) {
 Invoke-Remote "New-Item -ItemType Directory -Force $Root, $Root/data, C:/temp/bootstrap | Out-Null" | Out-Null
 Write-Host "==> scp 项目文件 → ${SshHost}:$Root/"
 Copy-Remote (Get-ChildItem $stage -Force | ForEach-Object { $_.FullName }) "$Root/"
-Remove-Item $stage -Recurse -Force
+Remove-Item -LiteralPath $stagePath -Recurse -Force
 
 # ---- 4. 远端建环境 ----
 $setup = "powershell -NoProfile -ExecutionPolicy Bypass -File $Root/deploy/remote-setup.ps1 -Root $Root -Port $Port"
 Invoke-Remote "$setup -Stage env"
 
-# ---- 5. 口令：随机 20 位，写临时文件 scp 过去，远端从文件喂给 set-password 后删除 ----
+# ---- 5. 已有用户时不重置管理员密码 ----
 $pwFile = Join-Path $Local "data\access-password.txt"
 if (-not $NoAuth -and -not $SkipPassword) {
-  $chars = (48..57) + (65..90) + (97..122)
-  $password = -join ((1..20) | ForEach-Object { [char]($chars | Get-Random) })
+  $existing = (Invoke-Remote "Test-Path -LiteralPath '$Root/data/auth.json'") | Select-Object -Last 1
+  if ("$existing".Trim() -eq "True") { $SkipPassword = $true }
+}
+if (-not $NoAuth -and -not $SkipPassword) {
+  New-Item -ItemType Directory -Force (Split-Path $pwFile -Parent) | Out-Null
+  $bytes = New-Object byte[] 15
+  $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+  try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+  $password = [Convert]::ToBase64String($bytes)
   $tmp = Join-Path $env:TEMP ("quotaboard-pw-" + [guid]::NewGuid().ToString("N") + ".txt")
   [IO.File]::WriteAllText($tmp, $password + "`n", [Text.Encoding]::ASCII)
   Copy-Remote @($tmp) "C:/temp/bootstrap/quotaboard-pw.txt"
@@ -109,4 +122,4 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "==> 部署完成：$url"
 if ($Tls) { Write-Host "    浏览器需先导入 certs\client.pfx 与 ca.crt" }
-if (-not $NoAuth -and (Test-Path $pwFile)) { Write-Host "    登录口令见 $pwFile" }
+if (-not $NoAuth -and -not $SkipPassword -and (Test-Path $pwFile)) { Write-Host "    管理员初始密码见 $pwFile" }

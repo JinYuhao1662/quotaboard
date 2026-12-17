@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import logging
 import mimetypes
@@ -24,7 +25,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-from .auth import COOKIE_NAME, Auth, hash_password, load_password_record, read_lockdown, save_password_record
+from .auth import COOKIE_NAME, Auth, admin_username, read_lockdown, set_password
+from .quota import CODEX_PROVIDER, QuotaService
 from .storage import Storage, ValidationError
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,10 +54,13 @@ class QuotaServer(ThreadingHTTPServer):
         secure_cookies: bool = False,
         trust_proxy: bool = False,
         ssl_context: ssl.SSLContext | None = None,
+        credentials_path: Path | None = None,
+        refresh_minutes: int = 15,
     ):
         super().__init__(addr, Handler)
         self.storage = storage
         self.auth = auth
+        self.quota = QuotaService(storage, credentials_path or storage.path.with_name("codex.json"), refresh_minutes)
         self.static_dir = Path(static_dir)
         self.secure_cookies = secure_cookies or ssl_context is not None
         self.trust_proxy = trust_proxy
@@ -63,6 +68,15 @@ class QuotaServer(ThreadingHTTPServer):
         self.lockdown_triggered = False
         if auth is not None:
             auth.on_lockdown = self.trigger_lockdown
+
+    def serve_forever(self, poll_interval=0.5):
+        self.quota.start()
+        super().serve_forever(poll_interval)
+
+    def server_close(self):
+        super().server_close()
+        if hasattr(self, "quota"):
+            self.quota.stop()
 
     # TLS 握手放到工作线程里做：不能在 accept 循环里握手，否则一个慢客户端就能卡住所有人
     def get_request(self):
@@ -130,17 +144,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(length) if length > 0 else b""
+        # 返回权限错误前也要读完请求体，否则 Windows 关闭套接字时可能丢掉响应。
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if self.headers.get("Transfer-Encoding") or not 0 <= length <= 2 * 1024 * 1024:
+            self.close_connection = True
+            raise ValidationError("请求体长度无效或超过 2 MiB")
+        return self.rfile.read(length) if length else b""
 
-    def _read_json(self):
-        raw = self._read_body()
+    @staticmethod
+    def _parse_json(raw: bytes) -> dict:
         if not raw:
             return {}
         try:
-            return json.loads(raw.decode("utf-8"))
+            obj = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ValidationError("请求体不是合法 JSON") from None
+        if not isinstance(obj, dict):
+            raise ValidationError("请求体必须是 JSON 对象")
+        return obj
 
     def _route(self) -> tuple[str, list[str]]:
         path = urlsplit(self.path).path
@@ -195,7 +219,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authorized(self) -> bool:
         auth = self.server.auth
-        return auth is None or auth.check(self._session_token())
+        username = auth.username(self._session_token()) if auth else admin_username()
+        if username is None:
+            return False
+        self.username = username
+        self.is_admin = auth is None or username == auth.admin
+        self.viewer = None if self.is_admin else username
+        return True
+
+    def _accounts(self, rows: list[dict]) -> list[dict]:
+        public = self.server.quota.annotate(rows)
+        if not self.is_admin:
+            for a in public:
+                a["owners"] = [self.username]
+        return public
+
+    def _forbidden(self) -> None:
+        self._error(HTTPStatus.FORBIDDEN, "需要管理员权限")
+
+    def _users(self) -> list[str]:
+        return self.server.auth.users() if self.server.auth else [admin_username()]
 
     def _deny(self, path: str) -> None:
         if path.startswith("/api/"):
@@ -206,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
     def _next_url(self) -> str:
         """登录页 / 登录提交里的 next 参数，只接受站内相对路径。"""
         n = (parse_qs(urlsplit(self.path).query).get("next") or [""])[0]
-        return n if n.startswith("/") and not n.startswith("//") and "\\" not in n else "/"
+        return n if n.startswith("/") and not n.startswith("//") and "\\" not in n and n.isprintable() else "/"
 
     def _render_login(self, status: int, error: str = "", hint: str = "") -> None:
         page = (self.server.static_dir / "login.html").read_text("utf-8")
@@ -249,94 +292,186 @@ class Handler(BaseHTTPRequestHandler):
                 return self._serve_static("/".join(parts[1:]))
             if path == "/api/health":
                 st = self.server.storage
-                return self._json(HTTPStatus.OK, {
-                    "ok": True, "dataPath": str(st.path), "count": len(st.list()), "mtime": st.mtime(),
+                health = {
+                    "ok": True, "count": len(st.list(viewer=self.viewer)),
                     "authEnabled": auth is not None, "tls": self.server.ssl_context is not None, "clientCert": self._peer_cn(),
-                })
+                }
+                if self.is_admin:
+                    health.update(dataPath=str(st.path), mtime=st.mtime())
+                return self._json(HTTPStatus.OK, health)
             if path == "/api/accounts":
-                return self._json(HTTPStatus.OK, {"accounts": self.server.storage.list()})
+                payload = {
+                    "accounts": self._accounts(self.server.storage.list(viewer=self.viewer)),
+                    "username": self.username, "isAdmin": self.is_admin, "authEnabled": auth is not None,
+                    "refreshMinutes": self.server.quota.refresh_minutes,
+                }
+                if self.is_admin:
+                    payload["users"] = self._users()
+                return self._json(HTTPStatus.OK, payload)
             if (id_ := self._account_id(parts)) is not None:
-                acc = self.server.storage.get(id_)
-                return self._json(HTTPStatus.OK, acc) if acc else self._error(HTTPStatus.NOT_FOUND, "账号不存在")
+                acc = self.server.storage.get(id_, viewer=self.viewer)
+                return self._json(HTTPStatus.OK, self._accounts([acc])[0]) if acc else self._error(HTTPStatus.NOT_FOUND, "账号不存在")
             return self._error(HTTPStatus.NOT_FOUND, "Not found")
-        except Exception as e:  # noqa: BLE001 - 任何异常都以 JSON 500 返回
+        except Exception:
             log.exception("GET %s failed", path)
-            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
+            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "读取失败，请联系管理员检查服务日志")
 
     do_HEAD = do_GET
 
+    def _oauth(self, key: int, action: str, raw: bytes) -> None:
+        if self.headers.get_content_type() != "application/json":
+            return self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "请使用 application/json")
+        origin = self.headers.get("Origin")
+        tls = self.server.ssl_context is not None or (
+            self.server.trust_proxy and self.headers.get("X-Forwarded-Proto", "").lower() == "https")
+        expected = ("https://" if tls else "http://") + self.headers.get("Host", "")
+        if origin is not None and origin.casefold() != expected.casefold():
+            return self._error(HTTPStatus.FORBIDDEN, "请从看板页面操作")
+        account = self.server.storage.get(key, viewer=self.viewer)
+        if not account:
+            return self._error(HTTPStatus.NOT_FOUND, "账号不存在")
+        if account.get("archived") or not CODEX_PROVIDER.match(account["provider"]):
+            raise ValidationError("只能为未归档的 Codex 账号管理授权")
+        body = self._parse_json(raw)
+        fields = {"loginId"} if action in ("status", "cancel") else set()
+        if body.keys() != fields:
+            raise ValidationError("授权参数不正确")
+        manager = self.server.quota.oauth
+        auth = self.server.auth
+        token = self._session_token() if auth else None
+        owner = hashlib.sha256((token or self._peer_cn() or self._client_ip()).encode()).digest()
+        if action == "start":
+            user = self.username
+            result = manager.start(account, self.viewer, owner, lambda: auth is None or auth.username(token) == user)
+        elif action in ("status", "cancel"):
+            result = manager.status(key, owner, body["loginId"], cancel=action == "cancel")
+        elif action == "disconnect":
+            manager.disconnect(account, self.viewer)
+            result = {"ok": True}
+        else:
+            return self._error(HTTPStatus.NOT_FOUND, "Not found")
+        return self._json(HTTPStatus.OK, result)
+
     def do_POST(self) -> None:
-        path, _ = self._route()
+        path, parts = self._route()
         try:
+            raw = self._read_body()
             auth = self.server.auth
             if path == "/login":
                 if auth is None:
-                    self._read_body()
                     return self._redirect("/")
-                form = parse_qs(self._read_body().decode("utf-8", "replace"))
+                form = parse_qs(raw.decode("utf-8", "replace"))
+                username = (form.get("username") or [""])[0]
                 password = (form.get("password") or [""])[0]
                 who = self._client_ip() + (f" cert={cn}" if (cn := self._peer_cn()) else "")
-                token, remaining = auth.login(password, who)
+                token, remaining = auth.login(username, password, who)
                 if token:
                     return self._redirect(self._next_url(), extra=[self._cookie(token, int(auth.session_seconds))])
                 if auth.locked:
                     return self._render_login(HTTPStatus.FORBIDDEN, "口令连续错误次数过多，服务已锁定并停止。")
-                return self._render_login(HTTPStatus.UNAUTHORIZED, "口令不对。", f"还可尝试 {remaining} 次，之后自动锁定。")
+                return self._render_login(HTTPStatus.UNAUTHORIZED, "用户名或密码不正确。", f"还可尝试 {remaining} 次，之后自动锁定。")
             if path == "/logout":
-                self._read_body()
                 if auth is not None:
                     auth.logout(self._session_token())
                 return self._redirect("/login" if auth is not None else "/", extra=[self._cookie("", 0)])
             if not self._authorized():
                 return self._deny(path)
 
+            if raw and self.headers.get_content_type() != "application/json":
+                return self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "请使用 application/json")
+            if path in ("/api/users", "/api/password"):
+                if not auth:
+                    return self._error(HTTPStatus.FORBIDDEN, "当前未启用登录")
+                if path == "/api/users":
+                    if not self.is_admin:
+                        return self._forbidden()
+                    body = self._parse_json(raw)
+                    auth.create_user(body.get("username"), body.get("password"))
+                    return self._json(HTTPStatus.CREATED, {"ok": True, "users": auth.users()})
+                body = self._parse_json(raw)
+                auth.change_password(self._session_token(), body.get("currentPassword"), body.get("newPassword"))
+                return self._json(HTTPStatus.OK, {"ok": True})
+            if path == "/api/accounts/refresh":
+                rows = self.server.storage.list(viewer=self.viewer)
+                return self._json(HTTPStatus.OK, {"results": self.server.quota.refresh(rows)})
+            if parts[-2:-1] == ["oauth"] and (id_ := self._account_id(parts[:-2])) is not None:
+                return self._oauth(id_, parts[-1], raw)
+            if parts[-1:] == ["credentials"] and (id_ := self._account_id(parts[:-1])) is not None:
+                body = self._parse_json(raw)
+                if body.keys() != {"accessToken", "accountId"}:
+                    raise ValidationError("请仅填写 Codex 访问令牌和账户 ID")
+
+                def save(account):
+                    self.server.quota.save_credentials(account, body["accessToken"], body["accountId"])
+
+                if not self.server.storage.configure_credentials(id_, save, viewer=self.viewer):
+                    return self._error(HTTPStatus.NOT_FOUND, "账号不存在")
+                return self._json(HTTPStatus.OK, {"ok": True})
+            if parts[-1:] == ["refresh"] and (id_ := self._account_id(parts[:-1])) is not None:
+                acc = self.server.storage.get(id_, viewer=self.viewer)
+                if not acc:
+                    return self._error(HTTPStatus.NOT_FOUND, "账号不存在")
+                results = self.server.quota.refresh([acc])
+                if not results:
+                    return self._error(HTTPStatus.BAD_REQUEST, "此账号已归档或不支持自动查询")
+                return self._json(HTTPStatus.OK, {"results": results})
             if path == "/api/accounts":
-                acc = self.server.storage.create(self._read_json())
+                if not self.is_admin:
+                    return self._forbidden()
+                acc = self.server.storage.create(self._parse_json(raw), users=self._users())
                 log.info("新增账号 #%s %s", acc["id"], acc["name"])
-                return self._json(HTTPStatus.CREATED, acc)
+                return self._json(HTTPStatus.CREATED, self._accounts([acc])[0])
             return self._error(HTTPStatus.NOT_FOUND, "Not found")
         except ValidationError as e:
             return self._error(HTTPStatus.BAD_REQUEST, str(e))
-        except Exception as e:  # noqa: BLE001
+        except Exception:
             log.exception("POST %s failed", path)
-            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
+            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "请求失败，请联系管理员检查服务日志")
 
     def do_PUT(self) -> None:
         path, parts = self._route()
         try:
+            raw = self._read_body()
             if not self._authorized():
                 return self._deny(path)
             if (id_ := self._account_id(parts)) is not None:
-                body = self._read_json()
-                acc = self.server.storage.update(id_, body)
+                body = self._parse_json(raw)
+                acc = self.server.storage.update(id_, body, viewer=self.viewer, users=self._users())
                 if acc is None:
                     return self._error(HTTPStatus.NOT_FOUND, "账号不存在")
                 action = "更新" if "archived" not in body else "归档" if acc["archived"] else "移回"
                 log.info("%s账号 #%s %s", action, acc["id"], acc["name"])
-                return self._json(HTTPStatus.OK, acc)
+                return self._json(HTTPStatus.OK, self._accounts([acc])[0])
             return self._error(HTTPStatus.NOT_FOUND, "Not found")
         except ValidationError as e:
             return self._error(HTTPStatus.BAD_REQUEST, str(e))
-        except Exception as e:  # noqa: BLE001
+        except PermissionError:
+            return self._forbidden()
+        except Exception:
             log.exception("PUT %s failed", path)
-            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
+            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "修改失败，请联系管理员检查服务日志")
 
     do_PATCH = do_PUT
 
     def do_DELETE(self) -> None:
         path, parts = self._route()
         try:
+            self._read_body()
             if not self._authorized():
                 return self._deny(path)
+            if not self.is_admin:
+                return self._forbidden()
             if (id_ := self._account_id(parts)) is not None:
                 if self.server.storage.delete(id_):
                     log.info("删除账号 #%s", id_)
                     return self._json(HTTPStatus.OK, {"ok": True})
                 return self._error(HTTPStatus.NOT_FOUND, "账号不存在")
             return self._error(HTTPStatus.NOT_FOUND, "Not found")
-        except Exception as e:  # noqa: BLE001
+        except ValidationError as e:
+            return self._error(HTTPStatus.BAD_REQUEST, str(e))
+        except Exception:
             log.exception("DELETE %s failed", path)
-            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
+            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "删除失败，请联系管理员检查服务日志")
 
     def log_message(self, fmt: str, *args) -> None:  # 访问日志降为 debug，避免刷屏
         log.debug("%s - %s", self.address_string(), fmt % args)
@@ -372,6 +507,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=int(os.environ.get("QUOTABOARD_PORT", "8765")), help="端口，默认 8765")
     s.add_argument("--data", default=os.environ.get("QUOTABOARD_DATA", str(DEFAULT_DATA)), help="数据文件路径（明文 JSON）；口令文件与锁定文件放在同目录")
     s.add_argument("--auth-file", default=os.environ.get("QUOTABOARD_AUTH_FILE"), help="口令哈希文件，默认 <数据目录>/auth.json")
+    s.add_argument("--codex-file", type=Path, default=os.environ.get("QUOTABOARD_CODEX_FILE"), help="Codex 凭证，默认 <数据目录>/codex.json")
+    s.add_argument("--refresh-minutes", type=int, default=os.environ.get("QUOTABOARD_REFRESH_MINUTES", "15"), help="后台刷新间隔（分钟），0 禁用定时刷新")
     s.add_argument("--no-auth", action="store_true", help="不要口令（只建议可信内网）")
     s.add_argument("--max-failures", type=int, default=int(os.environ.get("QUOTABOARD_MAX_FAILURES", "5")), help="连续错口令多少次后锁定并停止服务，默认 5")
     s.add_argument("--session-hours", type=float, default=float(os.environ.get("QUOTABOARD_SESSION_HOURS", "24")), help="登录会话闲置多少小时失效，默认 24")
@@ -386,6 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("set-password", help="设置访问口令（交互输入，或 --password / 环境变量 QUOTABOARD_PASSWORD）")
     sp.add_argument("--data", default=os.environ.get("QUOTABOARD_DATA", str(DEFAULT_DATA)))
     sp.add_argument("--auth-file", default=os.environ.get("QUOTABOARD_AUTH_FILE"))
+    sp.add_argument("--username", help="新建或重设指定用户的密码，默认操作 QUOTABOARD_ADMIN 指定的管理员")
     sp.add_argument("--password", help="直接给口令（会留在 shell 历史里，不推荐）")
 
     un = sub.add_parser("unlock", help="解除自锁（删除 LOCKDOWN.json）；请先换口令")
@@ -416,10 +554,11 @@ def cmd_set_password(args) -> int:
         if pw != getpass.getpass("再输一次："):
             print("两次输入不一致", file=sys.stderr)
             return 1
-    if len(pw) < 8:
-        print("口令至少 8 位", file=sys.stderr)
+    try:
+        set_password(auth_file, args.username if args.username is not None else admin_username(), pw)
+    except ValidationError as exc:
+        print(exc, file=sys.stderr)
         return 1
-    save_password_record(auth_file, hash_password(pw))
     print(f"口令已保存到 {auth_file}（PBKDF2-SHA256 哈希）。正在运行的服务需要重启才会用新口令。")
     return 0
 
@@ -462,6 +601,9 @@ def cmd_health(args) -> int:
 def cmd_serve(args) -> int:
     setup_logging(args.log_file)
     data_path, auth_file, lockdown_file = _paths(args)
+    if args.refresh_minutes < 0:
+        log.error("--refresh-minutes 不能小于 0")
+        return 2
 
     info = read_lockdown(lockdown_file)
     if info is not None:
@@ -470,9 +612,13 @@ def cmd_serve(args) -> int:
 
     auth: Auth | None = None
     if not args.no_auth:
-        env_pw = os.environ.get("QUOTABOARD_PASSWORD")
-        record = hash_password(env_pw) if env_pw else load_password_record(auth_file)
-        if record is None:
+        try:
+            auth = Auth.open(auth_file, lockdown_file, env_password=os.environ.get("QUOTABOARD_PASSWORD"),
+                             max_failures=args.max_failures, session_hours=args.session_hours)
+        except (ValidationError, RuntimeError) as exc:
+            log.error("用户配置错误：%s", exc)
+            return 2
+        if auth is None:
             if _is_loopback(args.host):
                 log.warning("未设置访问口令，仅本机监听 %s，跳过登录。对外开放前请先执行 set-password。", args.host)
             elif args.client_ca:
@@ -480,8 +626,6 @@ def cmd_serve(args) -> int:
             else:
                 log.error("监听 %s 会暴露给网络，但还没有设置访问口令。先执行 python -m quotaboard set-password；确实不需要口令（可信内网）请加 --no-auth。", args.host)
                 return 2
-        else:
-            auth = Auth(record, lockdown_file, max_failures=args.max_failures, session_hours=args.session_hours)
     elif args.client_ca:
         log.info("--no-auth：不用口令，由客户端证书（mTLS）完成身份验证")
     else:
@@ -504,7 +648,9 @@ def cmd_serve(args) -> int:
             ctx.load_verify_locations(cafile=args.client_ca)
 
     storage = Storage(data_path)
-    server = QuotaServer((args.host, args.port), storage, auth, secure_cookies=args.secure_cookies, trust_proxy=args.trust_proxy, ssl_context=ctx)
+    server = QuotaServer((args.host, args.port), storage, auth, secure_cookies=args.secure_cookies,
+                         trust_proxy=args.trust_proxy, ssl_context=ctx, credentials_path=args.codex_file,
+                         refresh_minutes=args.refresh_minutes)
     scheme = "https" if ctx else "http"
 
     shown_host = "127.0.0.1" if args.host in ("", "0.0.0.0") else args.host

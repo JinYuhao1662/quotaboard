@@ -49,6 +49,7 @@ const STATUS = {
   exhausted: { label: '耗尽',   icon: 'xcircle' },
   reset:     { label: '已重置', icon: 'refresh' },
   expired:   { label: '已到期', icon: 'ban' },
+  stale:     { label: '待刷新', icon: 'refresh' },
 };
 const ARCHIVE_REASONS = {
   banned:  { label: '已封号', icon: 'lock' },
@@ -87,9 +88,7 @@ function provColor(p) {
   const i = providerOrder.indexOf(k);
   return i < 0 ? '#8a9a94' : PROVIDER_FALLBACK[i % PROVIDER_FALLBACK.length];
 }
-const SHARED = '全部';                                   // 用户标签为空 = 共享账号，所有人可见
-const ownerOf = a => String(a.owner || '').trim();
-const normalizeOwner = v => { v = String(v || '').trim(); return (v === SHARED || v === '共享') ? '' : v; };
+const ownerLabel = a => a.owners.join('、') || '仅管理员';
 const H = 3600e3, D = 24 * H;
 const pad = n => String(n).padStart(2, '0');
 const dateStr = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -100,7 +99,9 @@ const parseLocal = s => new Date(s.includes('T') ? s : s + 'T00:00');           
 
 /* ===================== 状态 ===================== */
 let accounts = [];
-let health = null;
+let session = null;
+let refreshing = null;
+let loadVersion = 0;
 let view = 'cards';
 let sortBy = 'provider';
 let filterProvider = '';
@@ -108,10 +109,10 @@ let filterOwner = '';
 let archiveOpen = false;                                 // 归档栏默认收起
 const revealed = new Set();
 // 记住排序 / 视图 / 筛选 / 归档栏是否展开（仅本浏览器）
-const PREF_KEY = 'quotaboard.prefs';
+const prefsKey = () => `quotaboard.prefs.${session.username || 'local'}`;
 function loadPrefs() {
   try {
-    const p = JSON.parse(localStorage.getItem(PREF_KEY) || '{}');
+    const p = JSON.parse(localStorage.getItem(prefsKey()) || '{}');
     if (['provider', 'reset', 'expiry'].includes(p.sortBy)) sortBy = p.sortBy;
     if (['cards', 'table'].includes(p.view)) view = p.view;
     if (typeof p.filterOwner === 'string') filterOwner = p.filterOwner;
@@ -124,7 +125,7 @@ function loadPrefs() {
   if (q.has('provider')) filterProvider = q.get('provider').trim();
 }
 function savePrefs() {
-  try { localStorage.setItem(PREF_KEY, JSON.stringify({ sortBy, view, filterOwner, filterProvider, archiveOpen })); } catch { /* ignore */ }
+  try { localStorage.setItem(prefsKey(), JSON.stringify({ sortBy, view, filterOwner, filterProvider, archiveOpen })); } catch { /* ignore */ }
   syncUrl();
 }
 function syncUrl() {   // 地址栏跟着筛选走，随时可以复制 / 收藏
@@ -137,9 +138,9 @@ function syncUrl() {   // 地址栏跟着筛选走，随时可以复制 / 收藏
 }
 
 /* ===================== API ===================== */
-async function api(method, path, body) {
+async function api(method, path, body, { keepalive = false } = {}) {
   const res = await fetch(path, {
-    method,
+    method, keepalive,
     headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -153,16 +154,31 @@ async function api(method, path, body) {
   return data;
 }
 async function load() {
+  const version = ++loadVersion;
   try {
-    const [list, h] = await Promise.all([api('GET', '/api/accounts'), api('GET', '/api/health')]);
-    accounts = list.accounts || [];
-    health = h;
+    const { accounts: list, ...identity } = await api('GET', '/api/accounts');
+    if (version !== loadVersion) return;                    // 请求期间已保存新数据
+    if (session && (session.username !== identity.username || session.isAdmin !== identity.isAdmin)) {
+      location.reload();                                  // 其他标签页切换用户，清空当前页面的表单等旧状态
+      return;
+    }
+    const first = !session;
+    session = identity;
+    accounts = list;
+    syncQuotaDialogs();
+    if (first) {
+      loadPrefs();
+      document.getElementById('sort').value = sortBy;
+      applyViewButtons();
+    }
     render();
+    return true;
   } catch (e) {
     toast(`加载失败：${e.message}`);
   }
 }
 function replaceLocal(saved) {
+  loadVersion++;
   const i = accounts.findIndex(a => a.id === saved.id);
   if (i >= 0) accounts[i] = saved; else accounts.push(saved);
 }
@@ -178,6 +194,7 @@ async function setUsed(id, used) {
 }
 async function deleteAccount(id) {
   await api('DELETE', `/api/accounts/${id}`);
+  loadVersion++;
   accounts = accounts.filter(a => a.id !== id);
   render();
 }
@@ -188,6 +205,44 @@ async function setArchived(id, archived, reason) {
     toast(archived ? '已移到归档栏（页面底部）' : '已移回账号区');
   } catch (err) {
     toast(`${archived ? '归档' : '移回'}失败：${err.message}`);
+  }
+}
+
+function renderRefreshButtons() {
+  const supported = accounts.filter(a => !a.archived && a.quotaConfigured != null);
+  document.getElementById('quotaTools').hidden = !supported.length;
+  const auto = session.refreshMinutes ? `每 ${session.refreshMinutes} 分钟自动查询` : '自动查询已关闭';
+  const ready = supported.filter(a => a.quotaConfigured).length;
+  document.getElementById('quotaHint').textContent = `Codex · ${auto} · 已配置 ${ready}/${supported.length}`;
+  document.querySelectorAll('[data-refresh]').forEach(btn => {
+    const key = btn.dataset.refresh;
+    const active = refreshing === key;
+    btn.disabled = !!refreshing;
+    btn.classList.toggle('loading', active);
+    btn.innerHTML = icon('refresh', 'sm') + (active ? '查询中…' : key === 'all' ? '刷新全部余量' : '刷新余量');
+  });
+}
+async function refreshQuota(key, credentialsSaved = false) {
+  if (refreshing && !credentialsSaved) return;
+  const prefix = credentialsSaved ? '凭证已保存，' : '';
+  refreshing = key;
+  renderRefreshButtons();
+  try {
+    const path = key === 'all' ? '/api/accounts/refresh' : `/api/accounts/${key}/refresh`;
+    const { results } = await api('POST', path, {});
+    if (!await load()) {
+      if (credentialsSaved) toast('凭证已保存，暂时无法加载最新余量');
+      return;
+    }
+    const failed = results.filter(r => !r.ok);
+    if (!results.length) toast(prefix + '没有可查询的账号');
+    else if (key !== 'all') toast(prefix + (failed.length ? `刷新失败：${failed[0].error}` : '余量已刷新'));
+    else if (!failed.length) toast(`已刷新 ${results.length} 个账号的余量`);
+    else toast(`成功 ${results.length - failed.length} 个，失败 ${failed.length} 个 · ${failed[0].error}`);
+  } catch (e) { toast(`${prefix}刷新失败：${e.message}`); }
+  finally {
+    if (refreshing === key) refreshing = null;
+    renderRefreshButtons();
   }
 }
 
@@ -208,24 +263,32 @@ function addMonths(date, n) {
   return d;
 }
 function derive(acc, now = new Date()) {
-  const next = nextReset(acc, now);
-  const last = new Date(next.getTime() - 7 * D);
+  // 查询到的各窗口独立重置。过了重置时刻保留上次读数，直到下次查询确认。
+  const windows = (acc.quotaWindows || []).map(w => {
+    const reset = w.resetAt ? new Date(w.resetAt) : null;
+    const start = reset && w.seconds > 0 ? new Date(reset.getTime() - w.seconds * 1000) : null;
+    return { ...w, reset, start };
+  });
+  const upcoming = windows.filter(w => w.reset > now).sort((a, b) => a.reset - b.reset);
+  const stale = windows.some(w => w.reset && w.reset <= now);
+  const next = windows.length ? upcoming[0]?.reset || null : nextReset(acc, now);
+  const last = windows.length ? null : new Date(next.getTime() - 7 * D);
   const updated = acc.quotaUpdatedAt ? new Date(acc.quotaUpdatedAt) : null;
-  const inferredReset = !!updated && updated < last;       // 记录早于最近一次重置点
+  const inferredReset = !!last && !!updated && updated < last;
   const usedEff = inferredReset ? 0 : (acc.used || 0);
   const subStart = acc.subStart ? parseLocal(acc.subStart) : null;
   const subEnd = subStart && !isNaN(subStart) ? addMonths(subStart, 1) : null;
   const daysLeft = subEnd ? Math.ceil((subEnd - now) / D) : null;
   const expired = !!subEnd && subEnd <= now;                 // 到期优先级最高：到期后有额度也不可用
   const expiringSoon = !expired && daysLeft != null && daysLeft <= SOON_DAYS;
-  const status = expired ? 'expired' : inferredReset ? 'reset' : usedEff >= 100 ? 'exhausted' : usedEff >= LOW_USED ? 'low' : 'ok';
-  const deadline = expired ? null : (subEnd && subEnd < next ? subEnd : next);   // 最先到来的到期 / 重置
+  const status = expired ? 'expired' : stale ? 'stale' : inferredReset ? 'reset' : usedEff >= 100 ? 'exhausted' : usedEff >= LOW_USED ? 'low' : 'ok';
+  const deadline = expired ? null : (subEnd && (!next || subEnd < next) ? subEnd : next);
   const deadlineType = deadline && deadline === subEnd ? 'expiry' : 'reset';
-  return { ...acc, next, last, updated, inferredReset, usedEff, subStart, subEnd, daysLeft, expired, expiringSoon, status, deadline, deadlineType };
+  return { ...acc, windows, upcoming, next, last, updated, inferredReset, usedEff, subStart, subEnd, daysLeft, expired, expiringSoon, status, deadline, deadlineType };
 }
 function filtered(archived) {                              // 归档的账号只出现在归档栏，不进总览、时间线和账号区
   let list = accounts.filter(a => !!a.archived === archived).map(a => derive(a));
-  if (filterOwner) list = list.filter(a => !ownerOf(a) || ownerOf(a) === filterOwner);   // 共享账号在任何用户下都显示
+  if (filterOwner) list = list.filter(a => a.owners.includes(filterOwner));
   if (filterProvider) list = list.filter(a => a.provider === filterProvider);
   return list;
 }
@@ -235,29 +298,16 @@ function sortedList() {
   const bySubStart = (a, b) => String(a.subStart || '').localeCompare(String(b.subStart || '')) || a.id - b.id;   // 起始早的在前，再按录入先后
   const CMP = {
     provider: (a, b) => cmpProvider(a.provider, b.provider) || bySubStart(a, b),
-    reset:    (a, b) => a.next - b.next || bySubStart(a, b),
+    reset:    (a, b) => (a.next || Infinity) - (b.next || Infinity) || bySubStart(a, b),
     expiry:   (a, b) => (a.subEnd || Infinity) - (b.subEnd || Infinity) || bySubStart(a, b),
   };
   const cmp = CMP[sortBy] || CMP.provider;
   list.sort((a, b) => (a.expired - b.expired) || cmp(a, b));   // 已到期的沉底
-  const rec = list.filter(a => !a.expired && a.usedEff < 100).sort((a, b) => a.deadline - b.deadline)[0];
+  const rec = list.filter(a => a.deadline && a.status !== 'stale' && a.usedEff < 100).sort((a, b) => a.deadline - b.deadline)[0];
   list.forEach(a => { a.recommended = !!rec && a.id === rec.id; });
   return list;
 }
 const archivedList = () => filtered(true).sort((a, b) => String(b.archivedAt || '').localeCompare(String(a.archivedAt || '')) || b.id - a.id);   // 最近归档的在前
-function groupByOwner(list) {
-  const groups = new Map();
-  list.forEach(a => { const k = ownerOf(a) || SHARED; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a); });
-  const keys = [...groups.keys()].sort((a, b) => (b === SHARED) - (a === SHARED) || a.localeCompare(b, 'zh-Hans-CN'));   // 共享组排最前
-  return keys.map(k => [k, groups.get(k)]);
-}
-const groupIcon = k => icon(k === SHARED ? 'users' : 'user', 'sm');
-function groupStats(g) {
-  const act = g.filter(a => !a.expired);
-  const avail = act.filter(a => a.status === 'ok' || a.status === 'reset').length;
-  const avg = act.length ? Math.round(act.reduce((s, a) => s + a.usedEff, 0) / act.length) : 0;
-  return { act: act.length, avail, avg, expired: g.length - act.length };
-}
 
 /* ===================== 格式化 ===================== */
 function fmtCountdown(ms, short = false) {
@@ -277,7 +327,8 @@ function fmtRel(date) {
   if (h < 24) return `${h} 小时前`;
   return `${Math.floor(h / 24)} 天前`;
 }
-const fmtReset = a => `${DAYS[(a.resetDay || 1) - 1]} ${a.resetTime}`;
+const fmtWeekTime = d => `${DAYS[(d.getDay() + 6) % 7]} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const fmtReset = a => a.next ? fmtWeekTime(a.next) : '—';
 const fmtDate = d => `${d.getMonth() + 1}/${d.getDate()}`;
 const fmtDT = d => `${fmtDate(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
@@ -287,10 +338,10 @@ function renderOverview(list) {
   const active = list.filter(a => !a.expired);
   const totalUsed = active.reduce((s, a) => s + a.usedEff, 0);
   const overall = active.length ? Math.round(totalUsed / active.length) : 0;
-  const counts = { ok: 0, low: 0, exhausted: 0, reset: 0, expired: 0 };
+  const counts = { ok: 0, low: 0, exhausted: 0, reset: 0, expired: 0, stale: 0 };
   list.forEach(a => counts[a.status]++);
   const avail = counts.ok + counts.reset;
-  const soonest = [...active].sort((a, b) => a.next - b.next)[0];
+  const soonest = active.filter(a => a.next).sort((a, b) => a.next - b.next)[0];
   const expiring = active.filter(a => a.expiringSoon).sort((a, b) => a.subEnd - b.subEnd);
   const rec = list.find(a => a.recommended);
   const ringCls = overall >= 100 ? 's-exhausted' : overall >= LOW_USED ? 's-low' : 's-ok';
@@ -312,6 +363,7 @@ function renderOverview(list) {
           <span><i class="dot s-exhausted"></i>耗尽 <b>${counts.exhausted}</b></span>
           <span><i class="dot s-reset"></i>已重置 <b>${counts.reset}</b></span>
           <span><i class="dot s-expired"></i>已到期 <b>${counts.expired}</b></span>
+          ${counts.stale ? `<span><i class="dot s-stale"></i>待刷新 <b>${counts.stale}</b></span>` : ''}
         </div>
       </div>
     </div>
@@ -323,7 +375,7 @@ function renderOverview(list) {
     <div class="card tile">
       <div class="label">最近一次重置</div>
       <div class="value">${soonest ? fmtCountdown(soonest.next - now, true) : '—'}<small>${soonest ? '后' : ''}</small></div>
-      <div class="sub">${soonest ? `${esc(soonest.name)} · ${fmtReset(soonest)} · ${STATUS[soonest.status].label}` : '无有效账号'}</div>
+      <div class="sub">${soonest ? `${esc(soonest.name)} · ${fmtReset(soonest)} · ${STATUS[soonest.status].label}` : '暂无重置时间'}</div>
     </div>
     <div class="card tile">
       <div class="label">即将到期</div>
@@ -341,6 +393,38 @@ function renderOverview(list) {
 const TL = { scale: 150, pendingScroll: null, AX: 44, LH: 48, GH: 26, LABEL_W: 212, start: null, W: 0 };   // GH = 服务商分组标题行高
 const SCALES = [90, 150, 240];
 const dia = (x, y) => `M${x},${y - 6}L${x + 6},${y}L${x},${y + 6}L${x - 6},${y}Z`;
+
+function resetLabel(reset, now) {
+  return `${fmtWeekTime(reset)}<tspan class="cd"> · ${fmtCountdown(reset - now)}</tspan>`;
+}
+
+// 同一行以最长的有效窗口为底条，短窗口单独标出重置点。查询时刻不参与周期计算。
+function quotaLane(a, endT, cy, x, now) {
+  const main = a.upcoming.filter(w => w.start && w.start <= now).sort((a, b) => b.seconds - a.seconds)[0];
+  let lane = '';
+  let textX = 8;
+  if (main) {
+    const start = Math.max(0, x(main.start));
+    const end = x(Math.min(main.reset, endT));
+    lane += `<rect class="win cur" x="${start}" y="${cy - 8}" width="${end - start}" height="16" rx="5"><title>${esc(main.label)} · ${fmtDT(main.start)} 至 ${fmtDT(main.reset)}</title></rect>`;
+    if (x(main.start) >= 0) lane += `<path class="dia past-dia" d="${dia(start, cy)}"><title>已于 ${fmtDT(main.start)} 重置</title></path>`;
+    textX = end - start > 96 ? start + (start ? 14 : 8) : end + 12;
+  }
+  let labelEnd = 0;
+  for (const w of a.upcoming) {
+    const reset = w.reset;
+    if (reset >= endT) continue;
+    const rx = x(reset);
+    lane += `<path class="dia" d="${dia(rx, cy)}"><title>${esc(w.label)} · ${fmtDT(reset)} 重置 · 剩余 ${100 - w.used}%</title></path>`;
+    const flip = x(endT) - rx < 280 && rx >= 168;
+    const left = flip ? rx - 168 : rx + 9;
+    if (left >= labelEnd) {
+      lane += `<text class="rlabel" x="${flip ? rx - 9 : rx + 9}" y="${cy - 16}" text-anchor="${flip ? 'end' : 'start'}">${resetLabel(reset, now)}</text>`;
+      labelEnd = left + 168;
+    }
+  }
+  return lane + `<text class="win-text" x="${textX}" y="${cy + 4}">${a.status === 'stale' ? '上次' : ''}已用 ${a.usedEff}%</text>`;
+}
 
 function renderTimeline(list) {
   const host = document.getElementById('timeline');
@@ -399,23 +483,27 @@ function renderTimeline(list) {
     if (a.expired) { g += `<text class="muted-text" x="10" y="${cy + 4}">订阅已于 ${fmtDT(a.subEnd)} 到期 · 之后有额度也不可用，续订后继续</text>`; return; }
     const endT = a.subEnd ? a.subEnd.getTime() : start.getTime() + totalDays * D;   // 到期即截止
     let lane = `<g class="lane s-${a.status}">`;
-    if (a.last >= start) lane += `<path class="dia past-dia" d="${dia(x(a.last), cy)}"><title>${esc(a.name)} · 已于 ${fmtDT(a.last)} 重置</title></path>`;
-    let wStart = a.last.getTime(), r = a.next.getTime(), idx = 0;
-    while (wStart < endT) {
-      const wEnd = Math.min(r, endT);
-      const x1 = Math.max(0, x(wStart)), x2 = x(wEnd);
-      lane += `<rect class="win ${idx === 0 ? 'cur' : 'future'}" x="${x1}" y="${barY}" width="${Math.max(0, x2 - x1)}" height="${barH}" rx="5"/>`;
-      if (idx === 0) {                       // 当前周期标「已用 X%」：条够宽写在条里，不够宽写在条右侧
-        const inside = x2 - x1 > 96;
-        lane += `<text class="win-text" x="${inside ? x1 + (a.last >= start ? 14 : 8) : x2 + 12}" y="${cy + 4}">已用 ${a.usedEff}%</text>`;
+    if (a.windows.length) {
+      lane += quotaLane(a, endT, cy, x, now);
+    } else {
+      if (a.last >= start) lane += `<path class="dia past-dia" d="${dia(x(a.last), cy)}"><title>${esc(a.name)} · 已于 ${fmtDT(a.last)} 重置</title></path>`;
+      let wStart = a.last.getTime(), r = a.next.getTime(), idx = 0;
+      while (wStart < endT) {
+        const wEnd = Math.min(r, endT);
+        const x1 = Math.max(0, x(wStart)), x2 = x(wEnd);
+        lane += `<rect class="win ${idx === 0 ? 'cur' : 'future'}" x="${x1}" y="${barY}" width="${Math.max(0, x2 - x1)}" height="${barH}" rx="5"/>`;
+        if (idx === 0) {                       // 当前周期标「已用 X%」：条够宽写在条里，不够宽写在条右侧
+          const inside = x2 - x1 > 96;
+          lane += `<text class="win-text" x="${inside ? x1 + (a.last >= start ? 14 : 8) : x2 + 12}" y="${cy + 4}">已用 ${a.usedEff}%</text>`;
+        }
+        if (r < endT) {
+          const rx = x(r), flip = rx > W - 180;
+          lane += `<path class="dia" d="${dia(rx, cy)}"><title>${esc(a.name)} · ${fmtReset(a)} 重置 · ${fmtCountdown(r - now)}</title></path>`;
+          const txt = idx === 0 ? resetLabel(a.next, now) : `${fmtDate(new Date(r))} ${a.resetTime}`;
+          lane += `<text class="rlabel" x="${flip ? rx - 9 : rx + 9}" y="${ly}" text-anchor="${flip ? 'end' : 'start'}">${txt}</text>`;
+        }
+        wStart = r; r += 7 * D; idx++;
       }
-      if (r < endT) {
-        const rx = x(r), flip = rx > W - 180;
-        lane += `<path class="dia" d="${dia(rx, cy)}"><title>${esc(a.name)} · ${fmtReset(a)} 重置 · ${fmtCountdown(r - now)}</title></path>`;
-        const txt = idx === 0 ? `${fmtReset(a)}<tspan class="cd"> · ${fmtCountdown(r - now)}</tspan>` : `${fmtDate(new Date(r))} ${a.resetTime}`;
-        lane += `<text class="rlabel" x="${flip ? rx - 9 : rx + 9}" y="${ly}" text-anchor="${flip ? 'end' : 'start'}">${txt}</text>`;
-      }
-      wStart = r; r += 7 * D; idx++;
     }
     if (a.subEnd) {
       const ex = x(endT);
@@ -434,7 +522,7 @@ function renderTimeline(list) {
   const labels = rows.map(r => r.type === 'head'
     ? `<div class="tl-group" style="height:${TL.GH}px;background:color-mix(in oklab, ${provColor(r.provider)} 9%, var(--surface))"><i class="pdot" style="--pcolor:${provColor(r.provider)}"></i>${esc(r.provider)}<span class="n">${r.n}</span></div>`
     : `<div class="tl-label s-${r.a.status}" style="height:${TL.LH}px" data-goto="${r.a.id}">
-      <div class="txt"><div class="nm">${esc(r.a.name)}<span class="own">${esc(ownerOf(r.a) || SHARED)}</span></div><div class="pv"><i class="pdot" style="--pcolor:${provColor(r.a.provider)}"></i>${esc(r.a.provider || '未填')}</div></div>
+      <div class="txt"><div class="nm">${esc(r.a.name)}<span class="own" title="${esc(ownerLabel(r.a))}">${esc(ownerLabel(r.a))}</span></div><div class="pv"><i class="pdot" style="--pcolor:${provColor(r.a.provider)}"></i>${esc(r.a.provider || '未填')}</div></div>
       ${r.a.expired ? `<span class="pill xs" style="margin-left:auto">${icon('ban', 'sm')}已到期</span>` : ''}
     </div>`).join('');
 
@@ -466,7 +554,7 @@ function renderTimeline(list) {
   TL.pendingScroll = null;
 }
 
-/* ===================== 渲染：账号分组 / 列表 ===================== */
+/* ===================== 渲染：账号卡片 / 列表 ===================== */
 function chipsHTML(a, compact = false) {
   const mk = (ic, text, title, copy) => `<button class="chip ${compact ? 'icon-only' : ''}" title="${esc(title)}（点击复制）" data-copy="${esc(copy)}">${icon(ic, 'sm')}${compact ? '' : esc(text)}</button>`;
   const chips = [];
@@ -485,8 +573,26 @@ function pwHTML(a) {
 }
 const pillHTML = a => `<span class="pill">${icon(STATUS[a.status].icon, 'sm')}${STATUS[a.status].label}</span>`;
 const provHTML = a => `<span class="prov" style="--pcolor:${provColor(a.provider)}"><i></i>${esc(a.provider || '未填')}</span>`;
-const sharedHTML = a => ownerOf(a) ? '' : `<span class="prov" title="共享账号：不归属任何用户，所有人可见">${icon('users', 'sm')}${SHARED}</span>`;
+const ownerHTML = a => `<span class="owners">${icon(a.owners.length > 1 ? 'users' : 'user', 'sm')}${esc(ownerLabel(a))}</span>`;
 const tagHTML  = a => a.recommended ? `<span class="tag">${icon('star', 'sm')}建议优先</span>` : '';
+function quotaHTML(a) {
+  if (a.quotaConfigured == null) return '';
+  const labels = a.windows.map(w => {
+    const past = w.reset && w.reset <= Date.now();
+    const remaining = past ? '待刷新' : `剩余 ${100 - w.used}%`;
+    const reset = w.reset ? `${fmtDT(w.reset)} ${past ? '已过重置点' : '重置'}` : '重置时间未知';
+    return `<div class="meta"><span>${esc(w.label)}</span><b>${remaining}</b><span class="spacer"></span>${reset}</div>`;
+  });
+  const hint = a.quotaConfigured ? a.quotaError : '';
+  if (hint) {
+    const checked = a.quotaCheckedAt && a.quotaConfigured ? ` · ${fmtRel(new Date(a.quotaCheckedAt))}尝试` : '';
+    labels.push(`<div class="quota-warning">${icon('info', 'sm')}<span>${esc(hint)}${checked}</span></div>`);
+  }
+  const connected = a.quotaMode === 'oauth';
+  const status = !a.quotaConfigured ? 'Codex 余量未配置' : `${esc(a.quotaPlan || 'Codex')} · ${connected ? '已授权' : '手动凭证'}`;
+  labels.push(`<div class="quota-setup"><span>${status}</span><button class="btn xs" data-oauth="${a.id}" aria-haspopup="dialog">${icon('key', 'sm')}${connected ? '管理授权' : '授权 Codex'}</button></div>`);
+  return `<div class="quota" title="${esc(a.quotaPlan || 'Codex')} · 已用额度取各周期中的最大值">${labels.join('')}</div>`;
+}
 function subLine(a) {
   if (!a.subEnd) return `<span class="faint">未填订阅开始日期</span>`;
   const range = `订阅 ${fmtDT(a.subStart)} 至 ${fmtDT(a.subEnd)}`;
@@ -496,39 +602,46 @@ function subLine(a) {
 }
 const ARCHIVE_TIP = '已封号、已到期的账号可以移到归档栏，之后随时移回';
 function actionsHTML(a, compact = false) {
-  const primary = a.expired
-    ? `<button class="btn sm" data-renew="${a.id}">${compact ? '' : icon('calendar', 'sm')}续订</button>`
-    : a.inferredReset
-      ? `<button class="btn sm" data-confirm-reset="${a.id}">${compact ? '' : icon('check', 'sm')}确认已重置</button>`
-      : `<button class="btn sm" data-quick="${a.id}">${compact ? '' : icon('gauge', 'sm')}更新额度</button>`;
+  const codex = a.quotaConfigured != null;
+  let primary = codex ? `<button class="btn sm refresh" data-refresh="${a.id}"></button>` : '';
+  if (a.expired) {
+    if (session.isAdmin) primary += `<button class="btn sm" data-renew="${a.id}">${compact ? '' : icon('calendar', 'sm')}续订</button>`;
+  } else if (a.inferredReset) {
+    primary += `<button class="btn sm" data-confirm-reset="${a.id}">${compact ? '' : icon('check', 'sm')}确认已重置</button>`;
+  } else if (!codex) {
+    primary += `<button class="btn sm" data-quick="${a.id}">${compact ? '' : icon('gauge', 'sm')}更新额度</button>`;
+  }
+  if (!session.isAdmin) return primary;
   const edit = `<button class="btn sm ghost" data-edit="${a.id}">${compact ? '' : icon('edit', 'sm')}编辑</button>`;
   return compact
     ? `${primary}${edit}<button class="icon-btn" data-archive="${a.id}" title="归档：${ARCHIVE_TIP}">${icon('archive', 'sm')}</button>`
     : `<button class="btn sm ghost lead" data-archive="${a.id}" title="${ARCHIVE_TIP}">${icon('archive', 'sm')}归档</button>${primary}${edit}`;
 }
 function archivedActionsHTML(a, compact = false) {
+  if (!session.isAdmin) return '';
   return `<button class="btn sm" data-unarchive="${a.id}" title="移回账号区，重新计入总览和时间线">${compact ? '' : icon('restore', 'sm')}移回</button>`
     + `<button class="btn sm ghost" data-edit="${a.id}">${compact ? '' : icon('edit', 'sm')}编辑</button>`;
 }
 const reasonOf = a => (ARCHIVE_REASONS[a.archiveReason] ? a.archiveReason : 'other');
 const reasonHTML = a => `<span class="pill r-${reasonOf(a)}">${icon(ARCHIVE_REASONS[reasonOf(a)].icon, 'sm')}${ARCHIVE_REASONS[reasonOf(a)].label}</span>`;
-const ownerHTML = a => ownerOf(a) ? `<span class="prov">${icon('user', 'sm')}${esc(ownerOf(a))}</span>` : sharedHTML(a);   // 归档栏不按用户分组，标在卡片上
 const archivedAtOf = a => { const d = a.archivedAt ? new Date(a.archivedAt) : null; return d && !isNaN(d) ? d : null; };
 
 function cardHTML(a) {
   const now = Date.now();
   return `<article class="card acct s-${a.status} ${a.recommended ? 'recommended' : ''}" data-id="${a.id}">
-    <div class="head"><div class="who">${provHTML(a)}${sharedHTML(a)}${tagHTML(a)}</div>${pillHTML(a)}</div>
+    <div class="head"><div class="who">${provHTML(a)}${tagHTML(a)}</div>${pillHTML(a)}</div>
     <div class="name">${esc(a.name)}</div>
     <div class="login">${esc(a.account)}<button class="icon-btn" data-copy="${esc(a.account)}" title="复制账号">${icon('copy', 'sm')}</button></div>
+    ${session.isAdmin ? ownerHTML(a) : ''}
     <div>
       <div class="meter-row">
-        <span class="big"><span class="pct">${a.usedEff}%</span><small>已用${a.inferredReset ? '（推断）' : ''}</small></span>
-        <span class="right">${a.inferredReset ? `记录值 ${a.used}%` : (a.updated ? '记录于 ' + fmtRel(a.updated) : '')}</span>
+        <span class="big"><span class="pct">${a.usedEff}%</span><small>${a.status === 'stale' ? '上次' : ''}已用${a.inferredReset ? '（推断）' : ''}</small></span>
+        <span class="right">${a.inferredReset ? `记录值 ${a.used}%` : (a.updated ? (a.windows.length ? '查询于 ' : '记录于 ') + fmtRel(a.updated) : '')}</span>
       </div>
       <div class="meter" ${a.expired ? '' : `data-drag="${a.id}" title="拖动或点击修改已用额度"`}><i style="width:${a.usedEff}%"></i></div>
     </div>
-    <div class="meta">${icon('refresh', 'sm')}每${fmtReset(a)} 重置<span class="spacer"></span><span class="${a.expired ? 'faint' : ''}">${a.expired ? '已到期，不再重置' : fmtCountdown(a.next - now)}</span></div>
+    ${quotaHTML(a)}
+    ${a.windows.length ? '' : `<div class="meta">${icon('refresh', 'sm')}每${fmtReset(a)} 重置<span class="spacer"></span><span class="${a.expired ? 'faint' : ''}">${a.expired ? '已到期，不再重置' : fmtCountdown(a.next - now)}</span></div>`}
     <div class="meta">${icon('calendar', 'sm')}${subLine(a)}</div>
     ${a.notes ? `<div class="meta notes" title="${esc(a.notes)}">${icon('note', 'sm')}<span>${esc(a.notes)}</span></div>` : ''}
     ${a.inferredReset ? `<div class="note">${icon('info', 'sm')}<span>上次记录（${fmtRel(a.updated)}）早于最近一次重置 ${fmtDT(a.last)}，已按 0% 显示。确认后将已用额度记为 0%。</span></div>` : ''}
@@ -536,34 +649,25 @@ function cardHTML(a) {
     <div class="actions">${actionsHTML(a)}</div>
   </article>`;
 }
-function boardHTML(list) {
-  if (filterOwner) return `<div class="grid">${list.map(cardHTML).join('')}</div>`;   // 已选定用户：直接平铺
-  return groupByOwner(list).map(([k, g]) => { const s = groupStats(g); return `<section class="group">
-    <header class="group-head"><span class="group-title">${groupIcon(k)}${esc(k)}</span><span class="group-count">${g.length}</span><span class="group-sum">可用 ${s.avail}/${s.act} · 平均已用 ${s.avg}%${s.expired ? ` · 已到期 ${s.expired}` : ''}</span></header>
-    <div class="grid">${g.map(cardHTML).join('')}</div></section>`; }).join('');
-}
 function tableHTML(list) {
   const now = Date.now();
   const row = a => `<tr class="s-${a.status} ${a.recommended ? 'recommended' : ''}" data-id="${a.id}">
-      <td class="strong">${esc(a.name)}${tagHTML(a)}</td>
-      <td>${provHTML(a)}${sharedHTML(a)}</td>
+      <td class="strong">${esc(a.name)}${tagHTML(a)}${session.isAdmin ? ownerHTML(a) : ''}</td>
+      <td>${provHTML(a)}</td>
       <td class="mono">${esc(a.account)}<button class="icon-btn" data-copy="${esc(a.account)}" title="复制账号">${icon('copy', 'sm')}</button></td>
       <td class="num"><span class="mini"><span class="meter" ${a.expired ? '' : `data-drag="${a.id}" title="拖动或点击修改已用额度"`}><i style="width:${a.usedEff}%"></i></span><b class="pct">${a.usedEff}%</b></span></td>
       <td>${pillHTML(a)}</td>
-      <td>${fmtReset(a)}</td>
-      <td class="num">${a.expired ? '<span class="muted">—</span>' : fmtCountdown(a.next - now)}</td>
+      <td>${a.windows.length ? '' : fmtReset(a)}${quotaHTML(a)}</td>
+      <td class="num">${a.expired || !a.next ? '<span class="muted">—</span>' : fmtCountdown(a.next - now)}</td>
       <td class="num">${a.subEnd ? fmtDT(a.subEnd) + (a.expired ? ' <span style="color:var(--crit);font-weight:600">已到期</span>' : ` <span class="muted">${a.daysLeft} 天后</span>`) : '—'}</td>
       <td class="mono">${pwHTML(a)}</td>
       <td>${chipsHTML(a, true) || '<span class="muted">—</span>'}</td>
       <td class="notes" title="${esc(a.notes)}">${esc(a.notes) || '<span class="muted">—</span>'}</td>
       <td>${actionsHTML(a, true)}</td>
     </tr>`;
-  const body = filterOwner
-    ? list.map(row).join('')
-    : groupByOwner(list).map(([k, g]) => `<tr class="group"><td colspan="12">${groupIcon(k)}${esc(k)} <span class="muted">${g.length} 个账号</span></td></tr>${g.map(row).join('')}`).join('');
   return `<div class="card table-wrap"><table class="list">
-    <thead><tr><th>用户名</th><th>服务商</th><th>账号</th><th>已用额度</th><th>状态</th><th>重置时间</th><th>下次重置</th><th>订阅到期</th><th>密码</th><th>附加</th><th>备注</th><th></th></tr></thead>
-    <tbody>${body}</tbody></table></div>`;
+    <thead><tr><th>账号显示名</th><th>服务商</th><th>账号</th><th>已用额度</th><th>状态</th><th>余量与重置时间</th><th>下次重置</th><th>订阅到期</th><th>密码</th><th>附加</th><th>备注</th><th></th></tr></thead>
+    <tbody>${list.map(row).join('')}</tbody></table></div>`;
 }
 
 /* ===================== 渲染：归档栏 ===================== */
@@ -595,7 +699,7 @@ function archivedTableHTML(list) {
       <td>${archivedActionsHTML(a, true)}</td>
     </tr>`; };
   return `<div class="card table-wrap"><table class="list">
-    <thead><tr><th>用户名</th><th>服务商</th><th>用户</th><th>账号</th><th>归档原因</th><th>归档时间</th><th>订阅到期</th><th>密码</th><th>附加</th><th>备注</th><th></th></tr></thead>
+    <thead><tr><th>账号显示名</th><th>服务商</th><th>用户</th><th>账号</th><th>归档原因</th><th>归档时间</th><th>订阅到期</th><th>密码</th><th>附加</th><th>备注</th><th></th></tr></thead>
     <tbody>${list.map(row).join('')}</tbody></table></div>`;
 }
 function renderArchive(list) {                             // 和总览、账号区一样只看当前筛选下的账号，别人的归档不计数也不显示
@@ -608,52 +712,54 @@ function renderArchive(list) {                             // 和总览、账号
   host.innerHTML = `
     <button type="button" class="archive-head" data-archive-toggle aria-expanded="${archiveOpen}" aria-controls="archiveBody">
       ${icon('chevron', 'sm')}<h2>归档</h2><span class="count">${[`${list.length} 个`, ...parts].join(' · ')}</span>
-      <span class="hint">已封号、已到期的账号放这里，不计入总览和时间线，随时可以移回</span>
+      <span class="hint">已归档的账号不计入总览和时间线，停止自动查询</span>
     </button>
     <div id="archiveBody" ${archiveOpen ? '' : 'hidden'}>${archiveOpen ? body : ''}</div>`;
 }
 
 function renderFilters() {
-  const owners = [...new Set(accounts.map(ownerOf).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
+  const owners = [...new Set([...(session.users || []), ...accounts.flatMap(a => a.owners)])].sort();
   const provs = [...new Set(accounts.map(a => a.provider).filter(Boolean))].sort(cmpProvider);
-  if (accounts.length) {   // 数据还没加载时不要动筛选，否则刷新后记住的用户会被清掉
-    if (filterOwner && !owners.includes(filterOwner)) { filterOwner = ''; syncUrl(); }
-    if (filterProvider && !provs.includes(filterProvider)) {   // 升级前收藏的 ?provider=Claude 对应现在的 Claude 20X
-      const legacy = `${filterProvider} ${DEFAULT_TIER}`.toLowerCase();
-      filterProvider = provs.find(p => p.toLowerCase() === legacy) || '';
-      syncUrl();
-    }
+  if (!session.isAdmin || !owners.includes(filterOwner)) filterOwner = '';
+  if (filterProvider && !provs.includes(filterProvider)) {   // 升级前收藏的 ?provider=Claude 对应现在的 Claude 20X
+    const legacy = `${filterProvider} ${DEFAULT_TIER}`.toLowerCase();
+    filterProvider = provs.find(p => p.toLowerCase() === legacy) || '';
   }
+  syncUrl();
+  document.getElementById('ownerControl').hidden = !session.isAdmin;
   document.getElementById('ownerFilter').innerHTML = `<option value="">全部</option>` + owners.map(o => `<option value="${esc(o)}" ${o === filterOwner ? 'selected' : ''}>${esc(o)}</option>`).join('');
   document.getElementById('provFilter').innerHTML = `<option value="">全部</option>` + provs.map(p => `<option value="${esc(p)}" ${p === filterProvider ? 'selected' : ''}>${esc(p)}</option>`).join('');
-  document.getElementById('owners').innerHTML = [SHARED, ...owners].map(o => `<option value="${esc(o)}">`).join('');
   document.getElementById('providers').innerHTML = [...new Set([...PROVIDER_PRESETS, ...provs])].sort(cmpProvider).map(p => `<option value="${esc(p)}">`).join('');
 }
-function renderFooter() {
-  document.getElementById('logoutForm').hidden = !(health && health.authEnabled);
+function renderProfile() {
+  const btn = document.getElementById('profileBtn');
+  btn.hidden = document.getElementById('logoutForm').hidden = !session.authEnabled;
+  btn.title = session.isAdmin ? '账户管理 · 修改密码 / 新建用户' : '修改密码';
+  btn.innerHTML = icon(session.isAdmin ? 'users' : 'user', 'sm') + `<span>${esc(session.username)}</span>` + icon('chevron', 'sm');
+  document.getElementById('addBtn').hidden = !session.isAdmin;
 }
 function render() {
-  if (drag) return;                 // 正在拖动进度条时不要重绘，松手后由保存触发
+  if (!session || drag) return;
   refreshProviderOrder();
   renderFilters();
   const list = sortedList();
   renderOverview(list);
   renderTimeline(list);
-  const groups = groupByOwner(list);
   const archived = archivedList();
-  document.getElementById('countLabel').textContent = (filterOwner ? `${list.length} 个 · ${filterOwner}` : `${list.length} 个 · ${groups.length} 个用户标签`)
+  document.getElementById('countLabel').textContent = `${list.length} 个` + (filterOwner ? ` · ${filterOwner}` : '')
     + (archived.length ? ` · 另有 ${archived.length} 个已归档` : '');
-  renderFooter();
+  renderProfile();
   renderArchive(archived);
   const host = document.getElementById('accounts');
   if (!list.length) {
-    const msg = !accounts.length ? '还没有账号，点右上角「新增账号」开始'
+    const msg = !accounts.length ? (session.isAdmin ? '还没有账号，点右上角「新增账号」开始' : '还没有分配给你的账号，请联系管理员')
       : archived.length ? `${filterOwner || filterProvider ? '当前筛选下' : ''}没有在用的账号，${archived.length} 个在下面的归档栏里`
       : '当前筛选下没有账号';
     host.innerHTML = `<div class="card empty">${msg}</div>`;
-    return;
+  } else {
+    host.innerHTML = view === 'cards' ? `<div class="grid">${list.map(cardHTML).join('')}</div>` : tableHTML(list);
   }
-  host.innerHTML = view === 'cards' ? boardHTML(list) : tableHTML(list);
+  renderRefreshButtons();
 }
 
 /* ===================== 交互 ===================== */
@@ -661,23 +767,26 @@ let toastTimer;
 function toast(msg) {
   const t = document.getElementById('toast');
   t.textContent = msg; t.classList.add('show');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), msg.length > 16 ? 4000 : 1800);
 }
 function legacyCopy(text) {
   // navigator.clipboard 只在 HTTPS / localhost 可用；局域网明文 HTTP 下用传统办法：临时文本框选中后 execCommand('copy')
   const ta = document.createElement('textarea');
   ta.value = text; ta.setAttribute('readonly', '');
   ta.style.cssText = 'position:fixed;top:-1000px;left:0;opacity:0';
-  document.body.appendChild(ta);
+  // 模态框之外的元素不可聚焦，临时文本框也需要放在当前模态框里。
+  const active = document.activeElement;
+  (document.querySelector('dialog[open]') || document.body).appendChild(ta);
   ta.select(); ta.setSelectionRange(0, text.length);
   let ok = false;
   try { ok = document.execCommand('copy'); } catch { ok = false; }
-  document.body.removeChild(ta);
+  ta.remove();
+  active?.focus({ preventScroll: true });
   return ok;
 }
-function copyText(text) {
-  const done = () => toast('已复制');
-  const fail = () => toast('复制失败，请手动选择');
+function copyText(text, feedback = toast) {
+  const done = () => feedback('已复制');
+  const fail = () => feedback('复制失败，请手动选择');
   if (navigator.clipboard && window.isSecureContext) {
     navigator.clipboard.writeText(text).then(done, () => (legacyCopy(text) ? done() : fail()));
   } else {
@@ -688,17 +797,327 @@ function busy(btn, on) { if (btn) { btn.disabled = on; btn.style.opacity = on ? 
 
 const editor = document.getElementById('editor'), editorForm = document.getElementById('editorForm');
 const quick = document.getElementById('quick'), quickForm = document.getElementById('quickForm');
+const profile = document.getElementById('profile'), profileForm = document.getElementById('profileForm');
+const credentials = document.getElementById('credentials'), credentialsForm = document.getElementById('credentialsForm');
+const oauth = document.getElementById('oauth');
+
+for (const form of [credentialsForm, editorForm, oauth]) {
+  form.closest('dialog').addEventListener('cancel', e => { if (form.inert) e.preventDefault(); });
+}
+credentials.addEventListener('close', () => credentialsForm.reset());
+window.addEventListener('pagehide', () => {
+  credentialsForm.reset();
+  stopDeviceLogin(true);
+});
+
+const oauthStart = document.getElementById('oauthStart'), oauthManual = document.getElementById('oauthManual');
+const oauthDisconnect = document.getElementById('oauthDisconnect'), oauthCopy = document.getElementById('oauthCopy');
+const oauthDevice = document.getElementById('oauthDevice'), oauthLink = document.getElementById('oauthLink');
+const oauthCode = document.getElementById('oauthCode'), oauthTime = document.getElementById('oauthTime');
+const oauthStatus = document.getElementById('oauthStatus'), oauthError = oauth.querySelector('.form-error');
+let deviceLogin = null;
+
+function openOAuth(id) {
+  const a = accounts.find(a => a.id === id);
+  if (!a || a.archived || a.quotaConfigured == null || oauth.inert) return;
+  stopDeviceLogin(true);
+  oauth.dataset.id = id;
+  document.getElementById('oauthLogin').textContent = a.account;
+  oauthError.textContent = '';
+  renderOAuth(a);
+  oauth.showModal();
+  oauthStart.focus();
+}
+
+// 定时刷新或切回看板时，避免继续操作已移除、换邮箱或改用独立授权的账号。
+function syncQuotaDialogs() {
+  const available = (id, email) => accounts.find(a => a.id === +id && !a.archived && a.quotaConfigured != null && a.account === email);
+  if (credentials.open && !credentialsForm.inert) {
+    const a = available(credentialsForm.dataset.id, document.getElementById('credentialLogin').textContent);
+    if (!a || a.quotaMode === 'oauth') {
+      credentials.close();
+      toast('账号或授权状态已变更，请重新确认');
+    }
+  }
+  if (!oauth.open || oauth.inert) return;
+  const a = available(oauth.dataset.id, document.getElementById('oauthLogin').textContent);
+  if (!a) {
+    oauth.close();
+    toast('账号已变更，请重新确认');
+    return;
+  }
+  renderOAuth(a);
+}
+function renderOAuth(a) {
+  const connected = a.quotaMode === 'oauth';
+  document.getElementById('oauthTitle').textContent = connected ? '管理 Codex 授权' : '授权 Codex';
+  document.getElementById('oauthName').textContent = a.name;
+  const mode = document.getElementById('oauthMode');
+  mode.hidden = !!deviceLogin || !a.quotaConfigured;
+  mode.textContent = connected ? '已授权。如需改用手动凭证，请先断开授权。' : '当前使用手动凭证。授权后将优先使用独立登录，原凭证会保留。';
+  oauthManual.hidden = !!deviceLogin || connected;
+  oauthManual.textContent = a.quotaConfigured ? '更新手动凭证' : '手动配置凭证';
+  oauthDisconnect.hidden = !!deviceLogin || !connected;
+  oauthStart.hidden = !!deviceLogin;
+  oauthStart.textContent = connected ? '重新授权' : '获取设备码';
+  document.getElementById('oauthWait').hidden = document.getElementById('oauthCancel').hidden = !deviceLogin;
+}
+
+function cancelDeviceLogin(login) {
+  const { id, loginId } = login;
+  if (!loginId || login.cancelled) return;
+  login.cancelled = true;
+  void api('POST', `/api/accounts/${id}/oauth/cancel`, { loginId }, { keepalive: true })
+    .then(result => {
+      // 用户点击取消时，服务器可能已经完成了授权。
+      if (result?.status === 'success') {
+        void load();
+        toast('Codex 授权已在取消前完成，可在「管理授权」中断开');
+      }
+    })
+    .catch(() => toast('未能确认取消结果，请勿继续使用该设备码'));
+}
+function clearDeviceCode() {
+  oauthDevice.hidden = true;
+  oauthLink.removeAttribute('href');
+  oauthLink.textContent = oauthCode.textContent = oauthTime.textContent = '';
+}
+function stopDeviceLogin(cancel) {
+  const login = deviceLogin;
+  deviceLogin = null;
+  clearDeviceCode();
+  if (!login) return;
+  clearTimeout(login.poll);
+  clearInterval(login.clock);
+  if (cancel) cancelDeviceLogin(login);
+}
+oauth.addEventListener('close', () => { if (!oauth.open) stopDeviceLogin(true); });
+oauthManual.addEventListener('click', () => {
+  oauth.close();
+  openCredentials(+oauth.dataset.id);
+});
+oauthCopy.addEventListener('click', () => {
+  const login = deviceLogin;
+  if (!login || !oauthCode.textContent) return;
+  copyText(oauthCode.textContent, msg => { if (login === deviceLogin) oauthCopy.textContent = msg; });
+});
+
+async function finishOAuth(message) {
+  oauth.close();
+  toast(await load() ? message : `${message}，请刷新页面查看最新状态`);
+}
+function failDeviceLogin(message, cancel) {
+  stopDeviceLogin(cancel);
+  syncQuotaDialogs();
+  oauthError.textContent = message;
+  oauthStart.focus();
+}
+async function pollDeviceLogin(login) {
+  if (!oauth.open || login !== deviceLogin) return;
+  let result;
+  try {
+    result = await api('POST', `/api/accounts/${login.id}/oauth/status`, { loginId: login.loginId });
+  } catch (err) {
+    if (!oauth.open || login !== deviceLogin) return;
+    if (err instanceof TypeError && Date.now() < login.expiresAt) {
+      oauthStatus.textContent = '网络异常，正在重试…';
+      login.poll = setTimeout(() => pollDeviceLogin(login), 2500);
+      return;
+    }
+    return failDeviceLogin(`无法确认授权结果，${err.message}`, true);
+  }
+  if (!oauth.open || login !== deviceLogin) return;
+  if (result?.status === 'success') {
+    stopDeviceLogin(false);
+    return finishOAuth('Codex 授权成功，余量已刷新');
+  }
+  if (result?.status === 'pending' && Date.now() < login.expiresAt) {
+    oauthStatus.textContent = '等待授权…';
+    login.poll = setTimeout(() => pollDeviceLogin(login), 2500);
+    return;
+  }
+  if (result?.status === 'pending' || result?.status === 'expired') {
+    return failDeviceLogin('设备码已过期，请重新获取。', result.status === 'pending');
+  }
+  if (result?.status === 'cancelled') return failDeviceLogin('本次授权已取消。', false);
+  failDeviceLogin(result?.error || '授权失败，请重试。', result?.status !== 'failed');
+}
+
+oauthStart.addEventListener('click', async () => {
+  if (deviceLogin) return;
+  const login = deviceLogin = { id: +oauth.dataset.id };
+  oauthError.textContent = '';
+  oauthStatus.textContent = '正在获取设备码…';
+  syncQuotaDialogs();
+  try {
+    const data = await api('POST', `/api/accounts/${login.id}/oauth/start`, {});
+    if (typeof data?.loginId === 'string') login.loginId = data.loginId;
+    // 请求返回时用户可能已关闭弹窗，或已为另一个账号发起授权。
+    if (!oauth.open || login !== deviceLogin) return cancelDeviceLogin(login);
+    if (!login.loginId || typeof data.userCode !== 'string' || !/^[A-Za-z0-9-]{6,32}$/.test(data.userCode) ||
+        !Number.isFinite(data.expiresIn) || data.expiresIn <= 0 ||
+        !['https://auth.openai.com/codex/device', 'https://auth.openai.com/codex/device/'].includes(data.verificationUrl)) {
+      return failDeviceLogin('授权链接或设备码无效，请重新获取。', true);
+    }
+    oauthLink.href = oauthLink.textContent = data.verificationUrl;
+    oauthCode.textContent = data.userCode;
+    oauthCopy.textContent = '复制设备码';
+    oauthDevice.hidden = false;
+    oauthCopy.focus();
+    oauthStatus.textContent = '等待授权…';
+    login.expiresAt = Date.now() + data.expiresIn * 1000;
+    const tick = () => {
+      const left = Math.ceil((login.expiresAt - Date.now()) / 1000);
+      if (left > 0) {
+        oauthTime.textContent = `${pad(Math.floor(left / 60))}:${pad(left % 60)} 后过期`;
+      } else {
+        clearInterval(login.clock);
+        clearDeviceCode();
+        oauthStatus.textContent = '正在确认授权结果…';
+      }
+    };
+    tick();
+    login.clock = setInterval(tick, 1000);
+    login.poll = setTimeout(() => pollDeviceLogin(login), 2500);
+  } catch (err) {
+    if (oauth.open && login === deviceLogin) failDeviceLogin(`获取设备码失败，${err.message}`, true);
+  }
+});
+
+oauthDisconnect.addEventListener('click', async () => {
+  const email = document.getElementById('oauthLogin').textContent;
+  if (!confirm(`确定断开 ${email} 的 Codex 授权？\n\n服务器将退出该账号的独立登录，所有共享此账号的用户都会受影响。如已保存手动凭证，看板将恢复使用它。`)) return;
+  oauthError.textContent = '';
+  oauth.inert = true;
+  oauthDisconnect.textContent = '正在断开…';
+  try {
+    await api('POST', `/api/accounts/${oauth.dataset.id}/oauth/disconnect`, {});
+    await finishOAuth('已断开 Codex 授权');
+  } catch (err) {
+    oauthError.textContent = `断开授权失败，${err.message}`;
+  } finally {
+    oauth.inert = false;
+    oauthDisconnect.textContent = '断开授权';
+    syncQuotaDialogs();
+  }
+});
+
+function openCredentials(id) {
+  const a = accounts.find(a => a.id === id);
+  if (!a || a.archived || a.quotaConfigured == null || a.quotaMode === 'oauth') return;
+  credentialsForm.reset();
+  credentialsForm.dataset.id = id;
+  document.getElementById('credentialsTitle').textContent = a.quotaConfigured ? '更新 Codex 凭证' : '配置 Codex 凭证';
+  document.getElementById('credentialName').textContent = a.name;
+  document.getElementById('credentialLogin').textContent = a.account;
+  credentialsForm.querySelector('.credential-status').textContent = a.quotaConfigured
+    ? '新凭证将替换原凭证，保存后不再显示。' : '只需填写这两项，保存后不再显示凭证。';
+  credentialsForm.querySelector('.form-error').textContent = '';
+  credentials.showModal();
+  credentialsForm.elements.accessToken.focus();
+}
+credentialsForm.addEventListener('submit', async e => {
+  e.preventDefault();
+  const error = credentialsForm.querySelector('.form-error');
+  error.textContent = '';
+  try {
+    const id = credentialsForm.dataset.id;
+    const accessToken = credentialsForm.elements.accessToken.value.trim();
+    const accountId = credentialsForm.elements.accountId.value.trim();
+    if (!accessToken || !accountId) throw new Error('请同时填写 Access Token 和 Account ID');
+    if (/[{}\s]/.test(accessToken + accountId)) throw new Error('请分别填写两个字段的值，请勿粘贴完整文件');
+    credentialsForm.reset();
+    credentialsForm.inert = true;
+    await api('POST', `/api/accounts/${id}/credentials`, { accessToken, accountId });
+    credentials.close();
+    toast('凭证已保存，正在查询余量…');
+    void refreshQuota(id, true);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally { credentialsForm.inert = false; }
+});
+
+function setProfileMode(create) {
+  const f = profileForm.elements;
+  profileForm.reset();
+  profileForm.querySelector('.form-error').textContent = '';
+  profileForm.querySelector('#profileActions').hidden = !session.isAdmin;
+  profileForm.querySelectorAll('[data-mode]').forEach(b => {
+    const active = (b.dataset.mode === 'create') === create;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', active);
+  });
+  document.getElementById('profileTitle').textContent = `${session.isAdmin ? '账户管理' : '修改密码'} · ${session.username}`;
+  f.username.closest('label').hidden = f.username.disabled = !create;
+  f.currentPassword.closest('label').hidden = f.currentPassword.disabled = create;
+  document.getElementById('passwordLabel').textContent = create ? '初始密码' : '新密码';
+  profileForm.querySelector('button[type=submit]').textContent = create ? '新建用户' : '保存密码';
+  if (!profile.open) profile.showModal();
+  (create ? f.username : f.currentPassword).focus();
+}
+document.getElementById('profileBtn').addEventListener('click', () => setProfileMode(false));
+profileForm.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => setProfileMode(b.dataset.mode === 'create')));
+profile.addEventListener('close', () => profileForm.reset());
+profileForm.addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = profileForm.elements;
+  const error = profileForm.querySelector('.form-error');
+  const newPassword = f.newPassword.value;
+  if (newPassword !== f.confirmPassword.value) {
+    error.textContent = '两次输入的密码不一致';
+    return f.confirmPassword.focus();
+  }
+  const create = !f.username.disabled;
+  const username = f.username.value.trim().toLowerCase();
+  const controls = profileForm.querySelectorAll('[data-mode],button[type=submit]');
+  controls.forEach(b => busy(b, true));
+  error.textContent = '';
+  try {
+    if (create) {
+      const data = await api('POST', '/api/users', { username, password: newPassword });
+      loadVersion++;
+      session.users = data.users;
+      renderFilters();
+    } else {
+      await api('POST', '/api/password', { currentPassword: f.currentPassword.value, newPassword });
+    }
+    profile.close();
+    toast(create ? `已新建用户 ${username}，可在编辑账号时分配` : '登录密码已修改');
+  } catch (err) {
+    error.textContent = err.message;
+  } finally { controls.forEach(b => busy(b, false)); }
+});
+
+function renderOwnerChoices(account) {
+  const host = document.getElementById('owners');
+  const selected = account ? account.owners : [session.users.includes(filterOwner) ? filterOwner : session.username];
+  const required = !account || selected.length > 0;
+  document.getElementById('ownersRequired').hidden = !required;
+  document.getElementById('ownersHelp').textContent = required
+    ? '至少勾选一位用户。所选用户可以查看账号和密码。'
+    : '此账号尚未分配，留空时仅管理员可见。';
+  // 尚未注册的旧标签只允许原账号保留或去掉。
+  const choices = account ? [...new Set([...session.users, ...selected])] : session.users;
+  host.innerHTML = choices.map(u =>
+    `<label><input type="checkbox" name="owners" value="${esc(u)}" ${selected.includes(u) ? 'checked' : ''}>${esc(u)}${session.users.includes(u) ? '' : '（未注册）'}</label>`
+  ).join('');
+  const first = host.querySelector('input');
+  host.onchange = () => first.setCustomValidity(required && !host.querySelector(':checked') ? '请至少勾选一位所属用户' : '');
+  host.onchange();
+}
 
 function openEditor(id, opts = {}) {
   const a = id ? accounts.find(x => x.id === id) : null;
   const f = editorForm.elements;
   editorForm.reset();
   document.getElementById('editorTitle').textContent = a ? (opts.renew ? `续订 · ${a.name}` : `编辑账号 · ${a.name}${a.archived ? '（已归档）' : ''}`) : '新增账号';
-  f.owner.value = a ? (ownerOf(a) || SHARED) : (filterOwner || SHARED);   // 新增时默认「全部」，正在筛选某个用户则默认该用户
+  editorForm.querySelector('.form-error').textContent = '';
+  renderOwnerChoices(a);
   f.name.value = a?.name || ''; f.provider.value = a?.provider || ''; f.account.value = a?.account || ''; f.password.value = a?.password || '';
   f.resetDay.value = a?.resetDay || 1; f.resetTime.value = a?.resetTime || '08:00';
   f.subStart.value = opts.renew || !a?.subStart ? nowLocalStr() : toLocalInput(a.subStart);
   f.used.value = f.usedRange.value = a && !opts.renew ? a.used : 0;
+  editorForm.dataset.initialUsed = a?.used ?? 0;
   f.notes.value = a?.notes || '';
   f.mailPlatform.value = a?.mailPlatform || ''; f.recoveryEmail.value = a?.recoveryEmail || ''; f.phone.value = a?.phone || ''; f.smsPlatform.value = a?.smsPlatform || ''; f.totp.value = a?.totp || '';
   f.password.type = 'password';
@@ -713,22 +1132,27 @@ editorForm.addEventListener('submit', async e => {
   if (!editorForm.reportValidity()) return;
   const f = editorForm.elements;
   const data = {
-    owner: normalizeOwner(f.owner.value), name: f.name.value.trim(), provider: f.provider.value.trim(), account: f.account.value.trim(), password: f.password.value,
+    owners: [...editorForm.querySelectorAll('input[name=owners]:checked')].map(box => box.value),
+    name: f.name.value.trim(), provider: f.provider.value.trim(), account: f.account.value.trim(), password: f.password.value,
     resetDay: +f.resetDay.value, resetTime: f.resetTime.value, subStart: f.subStart.value,
     used: Math.min(100, Math.max(0, +f.used.value || 0)), notes: f.notes.value.trim(),
     mailPlatform: f.mailPlatform.value.trim(), recoveryEmail: f.recoveryEmail.value.trim(), phone: f.phone.value.trim(), smsPlatform: f.smsPlatform.value.trim(), totp: f.totp.value.trim(),
   };
   const id = +editorForm.dataset.id;
-  const old = id ? accounts.find(x => x.id === id) : null;
-  if (old && old.used === data.used) delete data.used;      // 没改已用额度就不提交，避免刷新记录时间
+  if (id && data.used === +editorForm.dataset.initialUsed) delete data.used;  // 编辑时后台可能已刷新，保留服务端最新读数
   const btn = editorForm.querySelector('button[type=submit]');
-  busy(btn, true);
+  const error = editorForm.querySelector('.form-error');
+  error.textContent = '';
   try {
+    busy(btn, true);
+    editorForm.inert = true;
     await saveAccount(id, data);
-    editor.close(); toast('已保存');
+    editor.close();
+    toast('已保存');
   } catch (err) {
-    toast(`保存失败：${err.message}`);
-  } finally { busy(btn, false); }
+    error.textContent = `保存失败：${err.message}`;
+    error.scrollIntoView({ block: 'nearest' });
+  } finally { busy(btn, false); editorForm.inert = false; }
 });
 document.getElementById('editorDelete').addEventListener('click', async () => {
   const id = +editorForm.dataset.id;
@@ -758,7 +1182,7 @@ function openQuick(id) {
 }
 async function applyUsed(id, used, msg) {
   try { await setUsed(id, used); toast(msg); }
-  catch (err) { toast(`更新失败：${err.message}`); }
+  catch (err) { render(); toast(`更新失败：${err.message}`); }
 }
 quickForm.addEventListener('submit', e => {
   e.preventDefault();
@@ -786,8 +1210,10 @@ archiveForm.addEventListener('submit', e => {
 });
 
 document.addEventListener('click', e => {
-  const t = e.target.closest('[data-copy],[data-toggle-pw],[data-quick],[data-edit],[data-renew],[data-confirm-reset],[data-archive],[data-unarchive],[data-archive-toggle],[data-goto],[data-close],[data-tl]');
+  const t = e.target.closest('[data-oauth],[data-refresh],[data-copy],[data-toggle-pw],[data-quick],[data-edit],[data-renew],[data-confirm-reset],[data-archive],[data-unarchive],[data-archive-toggle],[data-goto],[data-close],[data-tl]');
   if (!t) return;
+  if (t.dataset.oauth)            return openOAuth(+t.dataset.oauth);
+  if (t.dataset.refresh)          return refreshQuota(t.dataset.refresh);
   if (t.dataset.copy != null)     return copyText(t.dataset.copy);
   if (t.dataset.togglePw)         { const id = +t.dataset.togglePw; revealed.has(id) ? revealed.delete(id) : revealed.add(id); return render(); }
   if (t.dataset.quick)            return openQuick(+t.dataset.quick);
@@ -878,10 +1304,6 @@ document.getElementById('viewSwitch').addEventListener('click', e => {
   applyViewButtons(); savePrefs();
   render();
 });
-loadPrefs();
-document.getElementById('sort').value = sortBy;
-applyViewButtons();
-syncUrl();
 
 // 深浅色切换（跟随系统，可手动覆盖并记住）
 const themeBtn = document.getElementById('themeBtn');
@@ -891,7 +1313,7 @@ themeBtn.addEventListener('click', () => { const next = isDark() ? 'light' : 'da
 let savedTheme = null; try { savedTheme = localStorage.getItem('theme'); } catch { /* ignore */ }
 applyTheme(savedTheme);
 
-render();                       // 先画空壳，避免闪烁
 load();
-setInterval(load, 60000);       // 每分钟重新拉取（多端修改保持一致）并刷新倒计时
+setInterval(() => { if (!document.hidden && !refreshing) load(); }, 60000);
+window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });

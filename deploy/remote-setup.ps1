@@ -8,7 +8,7 @@
   -NoAuth         不用口令
 #>
 param(
-  [string]$Root = "C:\ps_kernel\quotaboard",
+  [string]$Root = "C:\jinyuhao\quotaboard",
   [int]$Port = 38471,
   [string]$TaskName = "quotaboard-boot",
   [ValidateSet("all", "env", "service")][string]$Stage = "all",

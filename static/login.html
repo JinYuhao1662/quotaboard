@@ -15,9 +15,10 @@
   .logo svg { width: 24px; height: 24px; fill: none; stroke: #fff; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   h1 { margin: 0; font-size: 18px; font-weight: 800; letter-spacing: -0.01em; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
   .sub { margin: 4px 0 18px; color: var(--ink-3); font-size: 12.5px; }
+  label { display: block; text-align: left; font-size: 13px; color: var(--ink-2); margin: 12px 0 5px; }
   input { width: 100%; height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); font: inherit; }
   input:focus-visible { outline: 2px solid rgba(18,148,111,.45); outline-offset: 1px; border-color: var(--accent); }
-  button { width: 100%; height: 40px; margin-top: 10px; border: 0; border-radius: 10px; background: var(--grad); color: #fff; font: inherit; font-weight: 700; cursor: pointer; box-shadow: 0 10px 22px -10px rgba(18,148,111,.8); }
+  button { width: 100%; height: 40px; margin-top: 18px; border: 0; border-radius: 10px; background: var(--grad); color: #fff; font: inherit; font-weight: 700; cursor: pointer; box-shadow: 0 10px 22px -10px rgba(18,148,111,.8); }
   button:hover { filter: brightness(1.06); }
   .err { margin: 14px 0 0; color: var(--crit); font-weight: 600; font-size: 13px; }
   .hint { margin: 4px 0 0; color: var(--ink-3); font-size: 12px; }
@@ -29,12 +30,14 @@
 <main class="box">
   <div class="logo"><svg viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
   <h1>Coding Plan 额度看板</h1>
-  <p class="sub">请输入访问口令</p>
-  <form method="post" action="__ACTION__" autocomplete="off">
-    <input type="password" name="password" placeholder="访问口令" autofocus required autocomplete="current-password">
-    <button type="submit">进入</button>
+  <form method="post" action="__ACTION__">
+    <label for="username">用户名</label>
+    <input id="username" type="text" name="username" autofocus required autocomplete="username" autocapitalize="none" spellcheck="false">
+    <label for="password">密码</label>
+    <input id="password" type="password" name="password" required minlength="8" autocomplete="current-password">
+    <button type="submit">登录</button>
   </form>
-  <p class="err">__ERROR__</p>
+  <p class="err" role="alert">__ERROR__</p>
   <p class="hint">__HINT__</p>
 </main>
 </body>
