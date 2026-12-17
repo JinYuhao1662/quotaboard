@@ -463,6 +463,7 @@ def test_oauth_refresh_and_disconnect(srv, fake_codex, manual):
     fake_codex.approved.set()
     assert oauth_status(account, alice, ticket, wait=True)["status"] == "success"
     check_mode("oauth")
+    assert "quotaWindows" not in json.loads(request(account, headers=alice)[2])
     assert request(account + "/credentials", "POST", {**pair, "accessToken": "other"}, alice)[0] == 400
     assert request(account + "/refresh", "POST", {}, alice)[0] == 200
     row = json.loads(request(account, headers=alice)[2])

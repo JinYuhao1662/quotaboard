@@ -94,13 +94,17 @@ class OAuthManager:
         except (OSError, RuntimeError, ValueError):
             log.warning("未能检查中断的 Codex 授权，保留现有登录目录")
 
-    def _read(self, client: CodexClient, email: str) -> dict:
+    def _check_account(self, client: CodexClient, email: str) -> dict:
         account = client.account()
         if not account or account.get("type") != "chatgpt":
             raise RpcError("Codex 登录已失效，请重新授权")
         actual = account.get("email")
         if not isinstance(actual, str) or actual.strip().casefold() != email.strip().casefold():
             raise RpcError("授权邮箱与看板账号不一致，请使用该账号重新授权")
+        return account
+
+    def _read(self, client: CodexClient, email: str) -> dict:
+        account = self._check_account(client, email)
         return self.parse_limits(account, client.rate_limits())
 
     def probe(self, acc: dict) -> dict:
@@ -171,14 +175,15 @@ class OAuthManager:
                 client.wait_login(result["loginId"], job.cancel, LOGIN_SECONDS)
                 if job.cancel.is_set() or not valid():
                     raise RpcError("登录已结束，请重新登录看板后授权")
-                reading = self._read(client, acc["account"])
+                # 授权只核对账号身份，不顺带查询额度。额度由面板上的手动刷新触发。
+                self._check_account(client, acc["account"])
             if not (home / "auth.json").is_file():
                 raise RpcError("Codex 未能保存登录状态，请重新授权")
             # 在临界区内复核浏览器会话、用户归属和原授权。任何失败均不替换旧登录。
             with self._lock:
                 if job.cancel.is_set() or time.monotonic() >= job.deadline or not valid():
                     raise RpcError("授权已结束，请重新发起")
-                self.storage.set_oauth(acc, ref, viewer=viewer, reading=reading)
+                self.storage.set_oauth(acc, ref, viewer=viewer)
                 bound = True
                 job.status = "success"
             if acc.get("oauthRef"):

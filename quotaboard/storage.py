@@ -295,7 +295,7 @@ class Storage:
         return acc
 
     def set_oauth(self, snapshot: dict, ref: str | None, *, viewer: str | None, reading: dict | None = None) -> None:
-        """授权期间可能发生转交、改名或其他登录。原子提交目录引用与首次余量，令牌由 CLI 保管。"""
+        """授权期间可能发生转交、改名或其他登录。原子提交目录引用，令牌由 CLI 保管。"""
         with self._lock:
             doc = self._read()
             acc = next((a for a in doc["accounts"] if a["id"] == snapshot["id"]), None)
