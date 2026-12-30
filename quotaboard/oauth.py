@@ -116,6 +116,24 @@ class OAuthManager:
             with CodexClient(self.executable, home) as client:
                 return self._read(client, acc["account"])
 
+    def export_auth(self, acc: dict) -> str:
+        """返回该账号 Codex 登录目录中 auth.json 的完整内容（供本人迁移到其他设备）。"""
+        if not acc.get("oauthRef"):
+            raise ValidationError("此账号尚未完成 Codex 授权")
+        key = acc["id"]
+        with self._account_lock(key):
+            try:
+                home = self._home(key, acc["oauthRef"])
+            except RpcError as exc:
+                raise ValidationError(str(exc)) from None
+            path = home / "auth.json"
+            if path.is_symlink() or not path.is_file():
+                raise ValidationError("服务器上的 Codex 登录已失效，请重新授权")
+            try:
+                return path.read_text("utf-8")
+            except (OSError, UnicodeDecodeError):
+                raise ValidationError("无法读取 Codex 授权文件，请稍后重试") from None
+
     def start(self, acc: dict, viewer: str | None, owner: bytes, valid: Callable[[], bool]) -> dict:
         if not self.executable.is_file():
             raise ValidationError("服务器尚未安装 Codex CLI，请联系管理员")

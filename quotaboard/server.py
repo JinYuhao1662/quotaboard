@@ -348,6 +348,11 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "disconnect":
             manager.disconnect(account, self.viewer)
             result = {"ok": True}
+        elif action == "export":
+            # 导出的是可直接登录的完整凭据，仅管理员可操作，共享用户不可见。
+            if not self.is_admin:
+                return self._forbidden()
+            result = {"content": manager.export_auth(account)}
         else:
             return self._error(HTTPStatus.NOT_FOUND, "Not found")
         return self._json(HTTPStatus.OK, result)

@@ -84,7 +84,7 @@
 <dialog id="oauth" aria-labelledby="oauthTitle" aria-describedby="oauthName oauthLogin oauthNotice">
   <header><h3 id="oauthTitle"></h3><button type="button" class="icon-btn" data-close="oauth" aria-label="关闭"><svg class="i" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button></header>
   <div class="body">
-    <div class="credential-account"><b id="oauthName"></b><span class="mono" id="oauthLogin"></span></div>
+    <div class="credential-account"><div><b id="oauthName"></b><span class="mono" id="oauthLogin"></span></div><button class="btn sm" id="oauthExport" type="button" hidden>复制授权</button></div>
     <div id="oauthMode" hidden></div>
     <div id="oauthDevice" hidden>
       <div>复制设备码后，打开下方链接，用上方邮箱登录并输入设备码。</div>

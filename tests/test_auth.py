@@ -476,6 +476,22 @@ def test_oauth_refresh_and_disconnect(srv, fake_codex, manual):
         assert srv.storage.get(1)["used"] == 42
 
 
+def test_oauth_export_returns_auth_file_for_admin_only(srv, fake_codex):
+    admin, alice = login(srv), login(srv, "alice", "alice-pw")
+    account = url(srv, "/api/accounts/1")
+    assert request(account + "/oauth/export", "POST", {}, admin)[0] == 400
+    home = bind_oauth(srv, fake_codex, alice)
+    content = '{"tokens":{"access_token":"demo","refresh_token":"demo-r"}}\n'
+    (home / "auth.json").write_text(content, "utf-8")
+    assert request(account + "/oauth/export", "POST", {})[0] == 401
+    assert request(account + "/oauth/export", "POST", {}, alice)[0] == 403
+    assert request(account + "/oauth/export", "POST", {"extra": 1}, admin)[0] == 400
+    status, _, body = request(account + "/oauth/export", "POST", {}, admin)
+    assert status == 200 and json.loads(body) == {"content": content}
+    (home / "auth.json").unlink()
+    assert request(account + "/oauth/export", "POST", {}, admin)[0] == 400
+
+
 def test_oauth_wrong_email_does_not_bind(srv, fake_codex):
     admin = login(srv)
     account = url(srv, "/api/accounts/1")

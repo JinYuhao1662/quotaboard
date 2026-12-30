@@ -808,6 +808,7 @@ window.addEventListener('pagehide', () => {
 
 const oauthStart = document.getElementById('oauthStart'), oauthManual = document.getElementById('oauthManual');
 const oauthDisconnect = document.getElementById('oauthDisconnect'), oauthCopy = document.getElementById('oauthCopy');
+const oauthExport = document.getElementById('oauthExport');
 const oauthDevice = document.getElementById('oauthDevice'), oauthLink = document.getElementById('oauthLink');
 const oauthCode = document.getElementById('oauthCode'), oauthTime = document.getElementById('oauthTime');
 const oauthStatus = document.getElementById('oauthStatus'), oauthError = oauth.querySelector('.form-error');
@@ -854,6 +855,7 @@ function renderOAuth(a) {
   oauthManual.hidden = !!deviceLogin || connected;
   oauthManual.textContent = a.quotaConfigured ? '更新手动凭证' : '手动配置凭证';
   oauthDisconnect.hidden = !!deviceLogin || !connected;
+  oauthExport.hidden = !!deviceLogin || !connected || !session?.isAdmin;
   oauthStart.hidden = !!deviceLogin;
   oauthStart.textContent = connected ? '重新授权' : '获取设备码';
   document.getElementById('oauthWait').hidden = document.getElementById('oauthCancel').hidden = !deviceLogin;
@@ -980,6 +982,29 @@ oauthStart.addEventListener('click', async () => {
   }
 });
 
+oauthExport.addEventListener('click', async () => {
+  const email = document.getElementById('oauthLogin').textContent;
+  if (!confirm(`确定复制 ${email} 的 Codex 授权文件到剪切板？\n\n内容等同于该账号的登录凭据，可导入其他设备使用，请勿粘贴到不可信页面或分享给他人。`)) return;
+  oauthError.textContent = '';
+  busy(oauthExport, true);
+  oauthExport.textContent = '正在读取…';
+  let copied = false;
+  try {
+    const data = await api('POST', `/api/accounts/${oauth.dataset.id}/oauth/export`, {});
+    if (typeof data?.content !== 'string' || !data.content) throw new Error('授权文件内容为空');
+    copyText(data.content, msg => {
+      copied = true;
+      oauthExport.textContent = msg;
+      toast(msg);
+      setTimeout(() => { if (!oauthExport.disabled) oauthExport.textContent = '复制授权'; }, 1600);
+    });
+  } catch (err) {
+    oauthError.textContent = `复制授权失败，${err.message}`;
+  } finally {
+    busy(oauthExport, false);
+    if (!copied) oauthExport.textContent = '复制授权';
+  }
+});
 oauthDisconnect.addEventListener('click', async () => {
   const email = document.getElementById('oauthLogin').textContent;
   if (!confirm(`确定断开 ${email} 的 Codex 授权？\n\n服务器将退出该账号的独立登录，所有共享此账号的用户都会受影响。如已保存手动凭证，看板将恢复使用它。`)) return;
